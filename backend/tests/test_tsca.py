@@ -39,7 +39,7 @@ class DraftTests(unittest.TestCase):
             {"product_id": None, "quantity": 1, "description": "Sample", "sku_raw": "", "sku": None},
         ]
         draft = tsca.default_draft({"order_number": "PO-7"}, lines, today=date(2026, 11, 24))
-        self.assertEqual(draft["date"], "November 2026")
+        self.assertEqual(draft["date"], "24/11/2026")
         self.assertEqual(draft["reference"], "PO-7")
         self.assertEqual(draft["certification"], "")
         self.assertEqual([i["number"] for i in draft["items"]], ["5350583000191", "MGR2025", ""])

@@ -1,0 +1,8 @@
+# Loaded automatically next to docker-compose.yml inside the repository: builds the image
+# from source. Deployment bundles ship without this file and use the pre-built image.
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime

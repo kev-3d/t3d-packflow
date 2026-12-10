@@ -1,4 +1,5 @@
 import type { ShipmentDocField, ShipmentEmailField } from './types'
+import { formatDate } from './dates'
 
 export const FORWARDERS = ['DHL', 'DHL insured', 'TNT', 'UPS', 'MP', 'Shiplowcost', 'Other'] as const
 
@@ -40,8 +41,7 @@ export const todayIso = () => {
   return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10)
 }
 
-/** 2026-11-24 → 24.11.26, as the dates are written in the Export sheet. */
+/** 2026-11-24 → 24/11/2026: dates are shown as dd/mm/yyyy across the app. */
 export function sheetDate(iso: string): string {
-  const [year, month, day] = iso.split('-')
-  return year && month && day ? `${day}.${month}.${year.slice(2)}` : iso
+  return formatDate(iso)
 }

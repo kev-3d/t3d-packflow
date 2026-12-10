@@ -1,10 +1,12 @@
-import { AlertTriangle, CalendarDays, Clock, PackageCheck, PackageOpen, Truck } from 'lucide-react'
-import { useId, type MouseEvent } from 'react'
+import { AlertTriangle, Box, CalendarDays, ChevronDown, Clock, LoaderCircle, PackageCheck, PackageOpen, Truck } from 'lucide-react'
+import { useEffect, useId, useState, type MouseEvent } from 'react'
+import { api, type PackageItems } from '../../api'
 import {
   boxLabel, carrierLabel, compactDayLabel, countryName, packageTitle, parsePickupValue, pickupValue, splitMatches, urgencyOf,
   type Carrier, type Package, type Urgency,
 } from '../../checklist/model'
 import { keepFocusInScope, setDragPackage, useChecklist } from './context'
+import { PoPlanDialog } from './PoPlanDialog'
 
 /** Where the card is rendered decides its single action. */
 export type CardPlacement = 'por_empacar' | 'empacados' | 'schedule'
@@ -83,28 +85,118 @@ function CardAction({ pkg, placement }: { pkg: Package; placement: CardPlacement
   )
 }
 
+/* ---------- order lines (loaded when a card is opened, kept for the session) ---------- */
+
+const itemsCache = new Map<number, Promise<PackageItems>>()
+
+function loadItems(id: number): Promise<PackageItems> {
+  let pending = itemsCache.get(id)
+  if (!pending) {
+    pending = api.checklistItems(id)
+    pending.catch(() => itemsCache.delete(id))  // a failed load is retried next time
+    itemsCache.set(id, pending)
+  }
+  return pending
+}
+
+function OrderItems({ pkg, id }: { pkg: Package; id: string }) {
+  const [items, setItems] = useState<PackageItems | null>(null)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    let active = true
+    setFailed(false)
+    loadItems(pkg.id).then(result => { if (active) setItems(result) }).catch(() => { if (active) setFailed(true) })
+    return () => { active = false }
+  }, [pkg.id])
+
+  return (
+    <section id={id} className="ck-items" aria-label={`Order summary of ${packageTitle(pkg)}`}>
+      <header className="ck-items__head">
+        <h5>Order summary</h5>
+        {items && items.lines.length > 0 && (
+          <p>{items.units} {items.units === 1 ? 'unit' : 'units'} across {items.lines.length} line {items.lines.length === 1 ? 'item' : 'items'}</p>
+        )}
+      </header>
+      {!items && !failed && <p className="ck-items__state" role="status"><LoaderCircle className="spin" size={14} aria-hidden="true" /> Loading items…</p>}
+      {failed && <p className="ck-items__state" role="alert">The items could not be loaded. Close and open the card to try again.</p>}
+      {items && items.lines.length === 0 && (
+        <p className="ck-items__state">{pkg.orderId ? 'This order has no lines.' : 'Shipment added by hand on the Export page: no order lines.'}</p>
+      )}
+      {items && items.lines.length > 0 && (
+        <table className="ck-items__table">
+          <thead><tr><th scope="col">Product</th><th scope="col">Qty.</th><th scope="col">Unit weight</th></tr></thead>
+          <tbody>
+            {items.lines.map(line => (
+              <tr key={line.id}>
+                <td>{line.product}</td>
+                <td>{line.quantity}</td>
+                <td>{line.unit_weight_kg != null ? `${line.unit_weight_kg.toFixed(2)} kg` : '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </section>
+  )
+}
+
 export function PackageCard({ pkg, placement }: { pkg: Package; placement: CardPlacement }) {
   const { today } = useChecklist()
   const titleId = useId()
+  const itemsId = useId()
+  const [open, setOpen] = useState(false)
+  const [planOpen, setPlanOpen] = useState(false)
   const urgency = urgencyOf(pkg, today)
   const draggable = placement !== 'schedule'
+
+  // A click anywhere on the card opens it, except on its own controls (action button, pickup selector).
+  const onCardClick = (event: MouseEvent<HTMLElement>) => {
+    if ((event.target as HTMLElement).closest('button, select, a, input, label, .ck-items')) return
+    setOpen(value => !value)
+  }
+
   return (
     <article
       className="ck-card"
       data-urgency={urgency ?? undefined}
+      data-open={open || undefined}
       aria-labelledby={titleId}
       draggable={draggable}
       onDragStart={draggable ? event => setDragPackage(event, pkg) : undefined}
+      onClick={onCardClick}
     >
       <header className="ck-card__head">
-        <h4 id={titleId} className="ck-card__track"><Highlight text={packageTitle(pkg)} /></h4>
+        <h4 id={titleId} className="ck-card__client"><Highlight text={pkg.customer || 'No client'} /></h4>
         <CarrierBadge carrier={pkg.carrier} />
       </header>
-      <p className="ck-card__sub"><Highlight text={pkg.customer} /> · {countryName(pkg.destination)}</p>
-      <p className="ck-card__detail">
-        {/* The PO is the title while there is no tracking number; don't repeat it. */}
-        {pkg.tracking && pkg.po ? <><Highlight text={pkg.po} /> · </> : null}{boxLabel(pkg)}
+      <p className="ck-card__po">
+        {pkg.po
+          ? <>{/^po(?![a-z])/i.test(pkg.po) ? null : 'PO '}<b><Highlight text={pkg.po} /></b></>
+          : <b>No PO</b>} · {countryName(pkg.destination)}
       </p>
+      <p className="ck-card__detail">
+        {pkg.tracking ? <><Highlight text={pkg.tracking} /> · </> : null}{boxLabel(pkg)}
+      </p>
+      {/* Keyboard and screen-reader way to open the card (the click on the card is a mouse/touch shortcut). */}
+      <div className="ck-card__links">
+        <button
+          type="button"
+          className="ck-card__toggle"
+          aria-expanded={open}
+          aria-controls={itemsId}
+          onClick={() => setOpen(value => !value)}
+        >
+          <ChevronDown aria-hidden="true" size={14} />{open ? 'Hide items' : 'Show items'}
+        </button>
+        {pkg.orderId && (
+          <button type="button" className="ck-card__toggle ck-card__plan" aria-haspopup="dialog" onClick={() => setPlanOpen(true)}
+            aria-label={`View the packing plan of ${packageTitle(pkg)}`}>
+            <Box aria-hidden="true" size={14} />View plan
+          </button>
+        )}
+      </div>
+      {open && <OrderItems pkg={pkg} id={itemsId} />}
+      {planOpen && <PoPlanDialog pkg={pkg} onClose={() => setPlanOpen(false)} />}
       <footer className="ck-card__foot">
         {urgency && <UrgencyTag urgency={urgency} />}
         <CardAction pkg={pkg} placement={placement} />

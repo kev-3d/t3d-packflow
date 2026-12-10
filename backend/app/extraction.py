@@ -86,6 +86,31 @@ class _Cell:
     x: float
     y: float
     text: str
+    width: float = 0.0  # printed width (pt) from the font's glyph widths; 0 when the font has none
+
+
+def _text_width(cell: _Cell) -> float:
+    """Printed width of a fragment: measured when the font gives glyph widths, else CHAR_WIDTH per glyph."""
+    return cell.width if cell.width > 0 else len(cell.text) * CHAR_WIDTH
+
+
+def _measured_width(text: str, font_dict: Any, font_size: float, scale: float) -> float:
+    """Width (pt) of a fragment in a simple font that lists its glyph widths (/FirstChar, /Widths), else 0.
+    Small-print sentences are much narrower than the CHAR_WIDTH estimate, which glued them to labels."""
+    try:
+        if not font_dict or "/Widths" not in font_dict or not font_size:
+            return 0.0
+        widths = [float(w) for w in font_dict["/Widths"]]
+        first = int(font_dict.get("/FirstChar", 0))
+        missing = float(font_dict.get("/FontDescriptor", {}).get("/MissingWidth", 0) or 0) if "/FontDescriptor" in font_dict else 0.0
+        total = 0.0
+        for char in text:
+            code = ord(char.encode("cp1252", "replace")[0:1] or b"?")
+            index = code - first
+            total += widths[index] if 0 <= index < len(widths) and widths[index] else (missing or 500.0)
+        return total / 1000.0 * float(font_size) * scale
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return 0.0
 
 
 @dataclass
@@ -133,7 +158,9 @@ def _page_fragments(page: Any) -> list[_Cell]:
             return
         x = tm[4] * cm[0] + tm[5] * cm[2] + cm[4]
         y = tm[4] * cm[1] + tm[5] * cm[3] + cm[5]
-        fragments.append(_Cell(x=x, y=y, text=value))
+        # The font size is in text space: scale it by the text and page matrices' horizontal factor.
+        scale = abs(tm[0] * cm[0]) or 1.0
+        fragments.append(_Cell(x=x, y=y, text=value, width=_measured_width(value, font_dict, font_size, scale)))
 
     page.extract_text(visitor_text=visitor)
     return fragments
@@ -194,10 +221,11 @@ def _layout_rows(fragments: list[_Cell]) -> list[_Row]:
         for cell in sorted(row.cells, key=lambda item: item.x):
             if segments:
                 last = segments[-1]
-                if cell.x - (last.x + len(last.text) * CHAR_WIDTH) < CELL_GAP:
-                    segments[-1] = _Cell(last.x, row.y, f"{last.text} {cell.text}")
+                if cell.x - (last.x + _text_width(last)) < CELL_GAP:
+                    merged_width = cell.x + _text_width(cell) - last.x if last.width and cell.width else 0.0
+                    segments[-1] = _Cell(last.x, row.y, f"{last.text} {cell.text}", merged_width)
                     continue
-            segments.append(_Cell(cell.x, row.y, cell.text))
+            segments.append(_Cell(cell.x, row.y, cell.text, cell.width))
         rows.append(_Row(y=row.y, cells=segments))
     return rows
 
@@ -221,6 +249,12 @@ def _is_size(words: list[str], index: int) -> bool:
 
 def _column_numbers(words: list[str]) -> list[str]:
     return [word for index, word in enumerate(words) if _is_amount_word(word) and not _is_size(words, index)]
+
+
+def _signed_column_numbers(words: list[str]) -> list[str]:
+    """Column figures that may be negative ("-25.50" on a discount line)."""
+    return [word for index, word in enumerate(words)
+            if _is_amount_word(word.removeprefix("-")) and not _is_size(words, index)]
 
 
 def _to_number(token: str, decimal: str) -> float:
@@ -363,6 +397,18 @@ def _label_value(
     return None
 
 
+def _aligned_below(rows: list[_Row], index: int, cell: _Cell, accept: Callable[[str], str | None]) -> tuple[str, str] | None:
+    for other_row in rows[index + 1:index + 3]:
+        if not 0 < rows[index].y - other_row.y <= 16:
+            break
+        for other in other_row.cells:
+            if abs(other.x - cell.x) <= 3:
+                value = accept(other.text)
+                if value:
+                    return value, "below"
+    return None
+
+
 def _find_field(
     rows: list[_Row], fields: Iterable[str], accept: Callable[[str], str | None], *, anywhere: bool = True,
 ) -> tuple[str, str] | None:
@@ -382,15 +428,26 @@ def _find_field(
                 # A document title ("Purchase Order") is followed by its number, never by what is printed under it.
                 below = not inside and not lex.is_title(cell.text)
                 found = _label_value(rows, index, cell, hit.remainder, accept, below)
+                short = len(re.sub(r"[^A-Za-z]", "", cell.text)) <= 3
+                if not found and not inside and short and lex.is_title(cell.text) and not hit.remainder:
+                    # A bare "PO" field heading (not a document title such as "Purchase Order"): its value
+                    # is printed right under it, in the same column.
+                    found = _aligned_below(rows, index, cell, accept)
                 if found:
                     return found[0], f"label '{hit.synonym}' ({found[1]})"
     return None
+
+
+SHOP_ORDER = re.compile(r"^([A-Za-z][A-Za-z]{2,19})\s*#\s*(\d{2,12})$")  # "Shopify #2060"
 
 
 def _accept_order_number(text: str) -> str | None:
     words = text.split()
     if not words:
         return None
+    shop = SHOP_ORDER.match(text.strip())
+    if shop:
+        return f"{shop.group(1)}-{shop.group(2)}".upper()
     token = words[0].strip(":#,;()[]").rstrip(".")
     if not 3 <= len(token) <= 30 or not re.search(r"\d", token):
         return None
@@ -437,10 +494,47 @@ def _labeled_block(rows: list[_Row], fields: tuple[str, ...]) -> str:
                 line = next((other.text for other in other_row.cells if abs(other.x - cell.x) <= ADDRESS_COLUMN), None)
                 if line is None or line.rstrip().endswith(":"):
                     break
+                if VAT_ID.match(line.strip()) or re.search(r"\b(?:registration|vat no|tax id)\b", line, re.IGNORECASE):
+                    break  # "DE815420809" / "Tax Registration No." follow the address, they are not part of it
                 lines.append(line.strip())
                 previous_y = other_row.y
             if lines:
                 return "\n".join(lines)
+    return ""
+
+
+# A house number ("44", "315 a", "27D", "2901"), but not a brand such as "3D Prima" or "Rev1".
+HOUSE_NUMBER = re.compile(r"(?<![\w-])(?![23]D\b)\d{1,6}[A-Za-z]?(?![\w-])")
+STREET_WORD = re.compile(
+    r"\b(?:street|st|road|rd|avenue|ave|lane|ln|drive|dr|boulevard|blvd|way|court|ct|place|pl|square|"
+    r"rue|chemin|allee|allée|route|via|viale|piazza|calle|avenida|plaza|rua|"
+    r"str|stra(?:ss|ß)e|weg|platz|gasse|ring|damm|ufer|chaussee|"
+    r"gatan|gata|v[aä]gen|vej|gade|tie|katu|"
+    r"unit|suite|floor|fl|p\.?\s?o\.?\s?box|postfach|apartado)\b"
+    r"|(?:stra(?:ss|ß)e|str\.|gatan|v[aä]gen|weg|vej|gade)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_address_line(line: str) -> bool:
+    return bool(HOUSE_NUMBER.search(line) or STREET_WORD.search(line))
+
+
+def _address_only(block: str) -> str:
+    """The postal address of a Ship To / Bill To block, without the names printed above it.
+
+    Leading lines are a company, a contact person or a "c/o" recipient ("Umicore AG & Co. KG",
+    "Frank Diekmann"); the address starts at the first line with a house number or a street word
+    ("John-F.-Kennedy-Str. 44", "RUE HIPPOLYTE FOUCAULT"). A block with only names gives "".
+    """
+    lines = [line for line in block.split("\n") if line.strip()]
+    for index, line in enumerate(lines):
+        if line.strip().lower().startswith("c/o"):
+            continue
+        if _is_address_line(line):
+            # A name left out above and printed again inside the address ("c/o 3Dmensionals" ... "3Dmensionals").
+            names = {re.sub(r"^c/o\s+", "", name.strip(), flags=re.IGNORECASE).casefold() for name in lines[:index]}
+            return "\n".join(rest for rest in lines[index:] if rest.strip().casefold() not in names)
     return ""
 
 
@@ -787,21 +881,255 @@ def _totals(rows: list[_Row], decimal: str) -> dict[str, float]:
     lex = lexicon()
     found: dict[str, float] = {}
     for row in rows:
-        if not row.cells:
-            continue
-        hit = lex.find_label(row.cells[0].text, TOTAL_FIELDS)
-        if not hit or hit.field in found:
-            continue
-        rest = " ".join([hit.remainder] + [cell.text for cell in row.cells[1:]])
-        value = _amount_on_line(rest, decimal)
-        if value is not None:
-            found[hit.field] = value
+        for position, cell in enumerate(row.cells):
+            # The label usually opens the line; on some invoices a note sits to its left ("Intra-Community Supply").
+            hit = lex.find_label(cell.text, TOTAL_FIELDS)
+            if not hit:
+                continue
+            if hit.field not in found:
+                rest = " ".join([hit.remainder] + [other.text for other in row.cells[position + 1:]])
+                value = _amount_on_line(rest, decimal)
+                if value is not None:
+                    found[hit.field] = value
+            break
     return found
+
+
+# -- invoices laid out on two baselines (QuickBooks and similar) -------------------------------
+
+LABEL_FIELDS = HEADER_FIELDS + TOTAL_FIELDS + ("invoice_number",)
+ALIGNED_VALUE_DISTANCE = 12.0  # pt: a value printed beside its label, on a slightly different baseline
+EAN_IN_TEXT = re.compile(r"\bEAN\s*:?\s*(\d{8,14})\b", re.IGNORECASE)
+VAT_ID = re.compile(r"^[A-Z]{2}[0-9A-Z]{8,12}$")  # "DE815420809": a tax id ends an address block
+INVOICE_TITLE = re.compile(r"^(?:tax\s+|commercial\s+|proforma\s+)?invoice$", re.IGNORECASE)
+
+
+def _bare_label(cell: _Cell) -> bool:
+    """A cell that is only a label ("DATE", "SUBTOTAL"), with nothing after it in the same cell."""
+    hit = lexicon().find_label(cell.text, LABEL_FIELDS)
+    return bool(hit) and not hit.remainder.strip(" :")
+
+
+def _align_label_values(rows: list[_Row]) -> list[_Row]:
+    """Put values printed beside their labels, on a slightly different baseline, back on the label's row.
+
+    Some invoices (QuickBooks) print a block of labels ("INVOICE NO.", "DATE", "TERMS") with their values
+    to the right, each value about half a line higher than its label, so every value lands on a visual row
+    of its own. Within such a block the n-th value belongs to the n-th label. A block is only rewritten when
+    it has the same number of labels and values (at least two) and every pair is within
+    ALIGNED_VALUE_DISTANCE; anything else is left untouched.
+    """
+    result = list(rows)
+    index = 0
+    while index < len(result):
+        labels: list[tuple[int, _Cell]] = []
+        values: list[int] = []
+        scan = index
+        last_y = result[index].y
+        while scan < len(result) and last_y - result[scan].y <= 2 * ALIGNED_VALUE_DISTANCE:
+            row = result[scan]
+            last_cell = row.cells[-1] if row.cells else None
+            label_x = min((cell.x for _, cell in labels), default=None)
+            if last_cell and _bare_label(last_cell):
+                labels.append((scan, last_cell))
+                last_y = row.y
+            elif len(row.cells) == 1 and (label_x is None or row.cells[0].x > label_x) and (
+                _is_value_text(row.cells[0].text)
+                or (values and _is_word_value(row.cells[0].text)
+                    and any(abs(result[value].cells[0].x - row.cells[0].x) <= 3 for value in values))):
+                values.append(scan)
+                last_y = row.y
+            elif labels or values:
+                # Text in another column (an address, a payment note) does not end the block.
+                if all(cell.x < (label_x if label_x is not None else 0) for cell in row.cells):
+                    scan += 1
+                    continue
+                break
+            else:
+                break
+            scan += 1
+        label_x = min((cell.x for _, cell in labels), default=0)
+        paired = (
+            len(labels) >= 2 and len(labels) == len(values)
+            and all(result[value].cells[0].x > label_x for value in values)
+            and all(abs(result[value].y - result[label].y) <= ALIGNED_VALUE_DISTANCE
+                    for value, (label, _) in zip(values, labels))
+        )
+        if not paired:
+            index += 1
+            continue
+        for value, (label, _) in zip(values, labels):
+            cell = result[value].cells[0]
+            target = result[label]
+            result[label] = _Row(target.y, target.cells + [_Cell(cell.x, target.y, cell.text)])
+        drop = set(values)
+        result = [row for position, row in enumerate(result) if position not in drop]
+        index = scan - len(drop)
+    return result
+
+
+def _is_word_value(text: str) -> bool:
+    """A short value in words ("immediate payment", "Prepaid"): accepted only in a column of values."""
+    return len(text) <= 40 and len(text.split()) <= 4 and not lexicon().find_label(text, LABEL_FIELDS)
+
+
+def _is_value_text(text: str) -> bool:
+    """A short value: a number, a date, an amount or a few words ("30 days"), never a sentence or a label."""
+    if lexicon().find_label(text, LABEL_FIELDS) or len(text) > 40:
+        return False
+    return bool(re.search(r"\d", text))
+
+
+def _is_invoice(rows: list[_Row]) -> bool:
+    return any(INVOICE_TITLE.match(cell.text.strip()) for row in rows for cell in row.cells)
+
+
+# -- item tables whose lines span several visual rows --------------------------------------------
+
+
+def _header_columns(row: _Row) -> list[tuple[float, str]]:
+    """(x, column field) for each header cell that names a known column, left to right."""
+    columns = []
+    for cell in sorted(row.cells, key=lambda item: item.x):
+        fields = lexicon().column_fields(cell.text)
+        if len(fields) == 1:
+            columns.append((cell.x, next(iter(fields))))
+    return columns
+
+
+def _column_header_index(rows: list[_Row]) -> int | None:
+    """A table header that names at least a quantity and an amount column."""
+    for index, row in enumerate(rows):
+        fields = {field for _, field in _header_columns(row)}
+        if {"quantity", "amount"} <= fields:
+            return index
+    return None
+
+
+def _column_of(cell: _Cell, columns: list[tuple[float, str]]) -> str | None:
+    """The column a cell belongs to: the last header that starts at or before it (cells are left-aligned
+    or right-aligned inside their column, never left of it). Cells left of the first column are ignored."""
+    owner = None
+    for x, field in columns:
+        if cell.x >= x - 5:
+            owner = field
+    return owner
+
+
+def _is_total_row(row: _Row) -> bool:
+    lex = lexicon()
+    return any(lex.find_label(cell.text, TOTAL_FIELDS) for cell in row.cells) or _is_table_end(row)
+
+
+def _column_table_items(rows: list[_Row], header_index: int, decimal: str) -> tuple[list[dict[str, Any]], list[str], int]:
+    """Lines of a table where each line spans several visual rows (QuickBooks: ACTIVITY | DESCRIPTION |
+    QTY | TAX | RATE | AMOUNT). Every cell is assigned to its column by position; a line starts at the
+    row that carries a figure in the AMOUNT column. Returns (items, warnings, index where the table ends).
+    """
+    columns = _header_columns(rows[header_index])
+    lines: list[dict[str, list[str]]] = []
+    end_index = len(rows)
+    for index in range(header_index + 1, len(rows)):
+        row = rows[index]
+        if PAGE_FURNITURE.match(row.text.strip()) or _is_header(row):
+            continue  # "Page 1 of 2" and the header repeated on the next page
+        if _is_total_row(row):
+            end_index = index
+            break
+        cells = [(cell, _column_of(cell, columns)) for cell in row.cells]
+        cells = [(cell, field) for cell, field in cells if field]
+        if not cells:
+            continue  # a header continuation ("DATE") or the date column left of the table
+        starts_line = any(field == "amount" and _signed_column_numbers(cell.text.split()) for cell, field in cells)
+        if starts_line:
+            lines.append({})
+        if not lines:
+            continue
+        for cell, field in cells:
+            lines[-1].setdefault(field, []).append(cell.text)
+
+    items: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    for texts in lines:
+        line_number = len(items) + 1
+        joined = {field: " ".join(parts) for field, parts in texts.items()}
+        name_text = joined.get("product") or joined.get("description", "")
+        detail_text = " ".join(filter(None, (joined.get("description") if "product" in joined else "", joined.get("sku", ""), joined.get("ean", ""))))
+        code_words = [word.strip(",;()") for word in f"{detail_text} {name_text}".split()]
+        sku = next((word for word in code_words if MANUFACTURER_CODE.match(word)), "")
+        ean_match = EAN_IN_TEXT.search(f"{detail_text} {name_text}")
+        description = name_text
+
+        def number(field: str) -> float | None:
+            words = _signed_column_numbers(joined.get(field, "").split())
+            if not words:
+                return None
+            value = _to_number(words[-1].removeprefix("-"), decimal)
+            return -value if words[-1].startswith("-") else value
+
+        quantity, price, amount = number("quantity"), number("unit_price"), number("amount")
+        discount = number("discount") or 0.0
+        if quantity is None or quantity <= 0 or quantity != int(quantity):
+            warnings.append(f"Line {line_number}: no quantity could be read, so the line was skipped.")
+            continue
+        if price is None or amount is None or abs(quantity * price * (1 - discount / 100) - amount) > AMOUNT_TOLERANCE:
+            warnings.append(f"Line {line_number}: quantity x price does not match the amount. Check quantity and price.")
+            price, amount, discount = price or 0.0, amount or 0.0, 0.0
+        tax = re.sub(r"(?<=\w)-\s+", "-", joined.get("tax", "")).strip()  # a word wrapped at its hyphen: "Sales- Reverse"
+        items.append({
+            "line_number": line_number,
+            "sku_raw": sku,
+            "ean": ean_match.group(1) if ean_match else "",
+            "description": " ".join(description.split()),
+            "quantity": int(quantity),
+            "unit_price": price,
+            "requested_date": None,
+            "tax_label": tax,
+            "discount_percent": discount,
+            "amount": amount,
+        })
+    return items, warnings, end_index
+
+
+def _blocks_inconsistent(blocks: list[list[_Row]], decimal: str) -> bool:
+    """True when the one-row reader cannot read some line (no quantity, or quantity x price != amount)."""
+    for number, block in enumerate(blocks, start=1):
+        item, item_warnings = _parse_item(block, decimal, True, number)
+        if item is None or item_warnings:
+            return True
+    return False
+
+
+def _split_non_product_lines(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(products, charges): shipping and discount lines are left out of the products and renumbered."""
+    lex = lexicon()
+    products: list[dict[str, Any]] = []
+    charges: list[dict[str, Any]] = []
+    for item in items:
+        kind = lex.non_product_kind(item["description"])
+        if kind:
+            charges.append({"kind": kind, "description": item["description"], "amount": item["amount"]})
+        else:
+            products.append({**item, "line_number": len(products) + 1})
+    return products, charges
+
+
+def _charges_note(charges: list[dict[str, Any]]) -> str:
+    if not charges:
+        return ""
+    parts = "; ".join(f"{charge['description']} {charge['amount']:.2f}" for charge in charges)
+    return f"Not packed (charges, not products): {parts}"
+
+
+def _display_date(iso: str) -> str:
+    """"2026-10-11" -> "11/10/2026": dates shown to the user are dd/mm/yyyy."""
+    parts = iso.split("-")
+    return f"{parts[2]}/{parts[1]}/{parts[0]}" if len(parts) == 3 else iso
 
 
 def extract_pdf(content: bytes, filename: str) -> dict[str, Any]:
     reader = PdfReader(io.BytesIO(content))
-    rows = _document_rows(reader)
+    rows = _align_label_values(_document_rows(reader))
     text = "\n".join(row.text for row in rows)
     result = _base_result(filename, text)
     sources: dict[str, str] = result["field_sources"]
@@ -812,11 +1140,23 @@ def extract_pdf(content: bytes, filename: str) -> dict[str, Any]:
     blocks, first_index, end_index = _item_blocks(
         rows, header_index + 1 if header_index is not None else 0, quantity_only
     )
+    decimal = _detect_decimal(text.split())
+    # Lines that span several visual rows (QuickBooks invoices): only when the one-row reader found none.
+    column_items: list[dict[str, Any]] | None = None
+    column_warnings: list[str] = []
+    column_header = _column_header_index(rows)
+    if column_header is not None and not quantity_only:
+        found_items, found_warnings, column_end = _column_table_items(rows, column_header, decimal)
+        # The column reader is used when the one-row reader found nothing, or when it reads every line
+        # consistently and the one-row reader does not (a QuickBooks line without a date in its first
+        # row looks like a line start to the one-row reader: "21 - Non 69.00").
+        if found_items and (not blocks or (not found_warnings and _blocks_inconsistent(blocks, decimal))):
+            column_items, column_warnings, end_index = found_items, found_warnings, column_end
+            header_index, first_index = column_header, column_header + 1
+            blocks = []
     # The header zone (order number, dates, client) ends at the table header, or at the first line.
     before = rows[:header_index] if header_index is not None else rows[:first_index]
-    after = rows[end_index:] if blocks else rows
-
-    decimal = _detect_decimal(text.split())
+    after = rows[end_index:] if blocks or column_items else rows
     currency = _currency("\n".join(row.text for row in after), text)
     if currency is None:
         if not quantity_only:
@@ -827,7 +1167,8 @@ def extract_pdf(content: bytes, filename: str) -> dict[str, Any]:
     dates = _date_parts(text)
     day_first, ambiguous_format = _resolve_day_first(dates, currency)
 
-    items: list[dict[str, Any]] = []
+    items: list[dict[str, Any]] = list(column_items or [])
+    warnings.extend(column_warnings if column_items else [])
     for block in blocks:
         if quantity_only:
             item, item_warnings = _parse_quantity_only_item(block, len(items) + 1)
@@ -836,10 +1177,17 @@ def extract_pdf(content: bytes, filename: str) -> dict[str, Any]:
         warnings.extend(item_warnings)
         if item:
             items.append(item)
+    # Shipping charges and discounts are not goods to pack: noted, and still counted in the totals check.
+    items, charges = _split_non_product_lines(items)
 
     found = _find_field(before, ("order_number",), _accept_order_number) or _find_field(rows, ("order_number",), _accept_order_number)
+    invoice = _find_field(before, ("invoice_number",), _accept_order_number)
+    po_found = found
     if found:
         result["order_number"], sources["order_number"] = found
+    elif invoice:
+        # An invoice that does not quote the customer's PO: its own number identifies the order.
+        result["order_number"], sources["order_number"] = invoice
     else:
         warnings.append("Order number not found; a temporary number was assigned.")
 
@@ -856,7 +1204,7 @@ def extract_pdf(content: bytes, filename: str) -> dict[str, Any]:
             if ambiguous_format and order_parts[0] <= 12 and order_parts[1] <= 12:
                 warnings.append(
                     f"Order date {order_parts[0]:02d}/{order_parts[1]:02d}/{order_parts[2]} is ambiguous; "
-                    f"read as {result['order_date']}. Verify it."
+                    f"read as {_display_date(result['order_date'])} (dd/mm/yyyy). Verify it."
                 )
     else:
         warnings.append("Order date not found; today's date was used.")
@@ -877,6 +1225,8 @@ def extract_pdf(content: bytes, filename: str) -> dict[str, Any]:
         sources["requested_date"] = "item lines"
     else:
         found = _find_field(before, ("requested_date",), _accept_date, anywhere=False)
+        if found and _is_invoice(before) and "'Due Date'" in found[1]:
+            found = None  # on an invoice the due date is the payment date, not a delivery date
         parts = _cell_date(found[0]) if found else None
         requested = parts if isinstance(parts, str) else _to_iso(parts, day_first) if parts else None
         if requested:
@@ -899,7 +1249,7 @@ def extract_pdf(content: bytes, filename: str) -> dict[str, Any]:
         if items:
             warnings.append("This purchase order has no prices; only quantities were read.")
     else:
-        line_sum = round(sum(item["amount"] for item in items), 2)
+        line_sum = round(sum(item["amount"] for item in items) + sum(charge["amount"] for charge in charges), 2)
         if subtotal is None:
             subtotal = line_sum
             if items:
@@ -920,9 +1270,13 @@ def extract_pdf(content: bytes, filename: str) -> dict[str, Any]:
     result.update(
         {
             "terms": _find_terms(before),
-            "notes": _find_notes(after) or _find_notes(rows),
-            "delivery_address": _labeled_block(rows, ("delivery_address",)),
-            "billing_address": _labeled_block(rows, ("billing_address",)),
+            # An invoice that quotes the customer's PO keeps its own number in the notes.
+            "notes": "\n".join(filter(None, (
+                f"Invoice {invoice[0]}" if invoice and po_found else "", _charges_note(charges),
+                _find_notes(after) or _find_notes(rows)))),
+            # Only the postal address: the company and contact names are left out (the client is its own field).
+            "delivery_address": _address_only(_labeled_block(rows, ("delivery_address",))),
+            "billing_address": _address_only(_labeled_block(rows, ("billing_address",))),
             "currency": currency,
             "subtotal": subtotal,
             "tax_amount": tax,

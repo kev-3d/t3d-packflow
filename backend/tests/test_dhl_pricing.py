@@ -177,6 +177,17 @@ class QuoteTests(unittest.TestCase):
         manual = quote([piece(1.2)], dict(auto, shipment_date="2026-11-20", fuel_source="manual", fuel_pct=0), SURCHARGES)
         self.assertEqual(line(manual, "fuel"), 0)
 
+    def test_vat_is_zero_for_destinations_outside_the_eu(self):
+        for code in ("US", "GB", "CH", "NO", "AF", "IC"):
+            result = quote([piece(1.2)], dict(REFERENCE_INPUTS, destination=code, vat_pct=18), SURCHARGES)
+            self.assertEqual((result["vat"], result["rates"]["vat_pct"], result["rates"]["vat_applies"]), (0.0, 0.0, False), code)
+            self.assertEqual(result["total"], result["subtotal"])
+        for code in ("DE", "FR", "IE", "MC"):
+            result = quote([piece(1.2)], dict(REFERENCE_INPUTS, destination=code), SURCHARGES)
+            self.assertTrue(result["rates"]["vat_applies"], code)
+            self.assertEqual(result["rates"]["vat_pct"], 18.0)
+        self.assertGreater(quote([piece(1.2)], REFERENCE_INPUTS, SURCHARGES)["vat"], 0)
+
     def test_rejects_bad_inputs(self):
         for inputs in (dict(REFERENCE_INPUTS, destination="MT"), dict(REFERENCE_INPUTS, shipment_date="2027-01-02"),
                        dict(REFERENCE_INPUTS, service="x"), dict(REFERENCE_INPUTS, fuel_pct=None)):
@@ -239,7 +250,9 @@ class ShippingEndpointTests(unittest.TestCase):
         self.assertTrue(config["surcharges"]["fuel"]["weeks"])
         self.assertNotIn("regions", config["surcharges"]["demand"])
         germany = next(d for d in config["destinations"] if d["code"] == "DE")
-        self.assertEqual((germany["zone"], germany["demand_region"]), (1, "europe"))
+        self.assertEqual((germany["zone"], germany["demand_region"], germany["eu_vat"]), (1, "europe", True))
+        self.assertFalse(next(d for d in config["destinations"] if d["code"] == "US")["eu_vat"])
+        self.assertEqual(sum(d["eu_vat"] for d in config["destinations"]), 27)  # 26 EU states (Malta is the origin) plus Monaco
 
     def test_quote_errors_are_422(self):
         with self.assertRaises(HTTPException) as error:

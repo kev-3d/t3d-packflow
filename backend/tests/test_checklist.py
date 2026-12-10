@@ -5,9 +5,19 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+import io
+import os
+from unittest import mock
+
+from fastapi import UploadFile
+
 from app import database
-from app.checklist_routes import ChecklistAction, list_checklist, update_checklist
+from app.checklist_routes import (
+    ChecklistAction, confirm_pickup, list_checklist, pickup_email_draft, resend_pickup_email, update_checklist,
+)
 from app.shipments_routes import ShipmentCreate, create_shipment, ensure_order_shipment
+
+SMTP_ENV = {"SMTP_USER": "shipping@thought3d.com", "SMTP_PASSWORD": "", "EMAIL_FROM": "shipping@thought3d.com"}
 
 
 class ChecklistTest(unittest.TestCase):
@@ -101,6 +111,102 @@ class ChecklistTest(unittest.TestCase):
         [package] = list_checklist()
         self.assertEqual(package["id"], shipment["id"])
         self.assertEqual((package["carrier"], package["tracking"], package["items"], package["boxes"]), ("UPS", "1Z999", 0, []))
+
+
+class PickupEmailTest(unittest.TestCase):
+    """Confirm pickup with the client e-mail."""
+
+    # Same database fixtures as ChecklistTest, without re-running its tests.
+    setUp_db, tearDown_db = ChecklistTest.setUp, ChecklistTest.tearDown
+    finished_order, act = ChecklistTest.finished_order, ChecklistTest.act
+
+    def setUp(self):
+        self.setUp_db()
+        self.env = mock.patch.dict(os.environ, SMTP_ENV)
+        self.env.start()
+        self.sent = []
+        self.smtp = mock.patch("app.email_notify._smtp_send", side_effect=lambda config, message: self.sent.append(message))
+        self.smtp.start()
+        self.order_id, self.shipment_id = self.finished_order()
+        with database.connect() as db:
+            now = database.now_iso()
+            db.execute("""INSERT INTO clients (customer, email, created_at, updated_at)
+                          VALUES ('FBRC8 LLC ', 'ops@fbrc8.com; buyer@fbrc8.com', ?, ?)""", (now, now))
+            db.execute("""INSERT INTO analysis_reports (order_id, filename, pdf_content, created_at)
+                          VALUES (?, 'plan-PO7001.pdf', ?, ?)""", (self.order_id, b"%PDF-1.4 plan", now))
+        self.act(self.shipment_id, "pack")
+
+    def tearDown(self):
+        self.smtp.stop()
+        self.env.stop()
+        self.tearDown_db()
+
+    def pickup(self, **form):
+        values = {"send_email": True, "to": "", "subject": "", "note": "", "attach_packing_list": False, "files": [], **form}
+        return confirm_pickup(self.shipment_id, **values)
+
+    def test_draft_takes_recipients_from_clients(self):
+        draft = pickup_email_draft(self.shipment_id)
+        self.assertTrue(draft["configured"])
+        self.assertTrue(draft["client_found"])
+        self.assertEqual(draft["to"], ["ops@fbrc8.com", "buyer@fbrc8.com"])
+        self.assertEqual(draft["sender"], "shipping@thought3d.com")
+        self.assertEqual(draft["subject"], "Your package has been picked up – PO PO-7001")
+        self.assertEqual(draft["packing_list"], {"filename": "plan-PO7001.pdf"})
+        for expected in ("YOUR PACKAGE HAS BEEN PICKED UP", "PO-7001", "Germany", "Box 1 – B3"):
+            self.assertIn(expected, draft["preview"])
+
+    def test_pickup_sends_email_with_attachments_and_ticks_export(self):
+        upload = UploadFile(file=io.BytesIO(b"%PDF invoice"), filename="C:\\docs\\invoice.pdf")
+        result = self.pickup(to="ops@fbrc8.com", note="See you soon", attach_packing_list=True, files=[upload])
+        self.assertEqual(result["package"]["status"], "picked_up")
+        self.assertEqual(result["email"], {"status": "sent", "error": None, "recipients": ["ops@fbrc8.com"]})
+        message = self.sent[0]
+        self.assertEqual(message["To"], "ops@fbrc8.com")
+        self.assertEqual([p.get_filename() for p in message.iter_attachments()], ["plan-PO7001.pdf", "invoice.pdf"])
+        with database.connect() as db:
+            row = db.execute("SELECT email_client_sent, email_client_sent_at FROM shipments WHERE id = ?", (self.shipment_id,)).fetchone()
+        self.assertEqual(row["email_client_sent"], 1)
+        self.assertIsNotNone(row["email_client_sent_at"])
+
+    def test_invalid_email_changes_nothing(self):
+        for form, status in (({"to": "not-an-address"}, 422), ({"to": ""}, 422),
+                             ({"to": "a@b.com", "files": [UploadFile(file=io.BytesIO(b"x"), filename="run.exe")]}, 422)):
+            with self.assertRaises(HTTPException) as caught:
+                self.pickup(**form)
+            self.assertEqual(caught.exception.status_code, status)
+        self.assertEqual(list_checklist()[0]["status"], "packed")
+        self.assertEqual(self.sent, [])
+
+    def test_failed_send_keeps_pickup_and_can_be_resent(self):
+        with mock.patch("app.email_notify._smtp_send", side_effect=OSError("network down")):
+            result = self.pickup(to="ops@fbrc8.com")
+        self.assertEqual(result["package"]["status"], "picked_up")
+        self.assertEqual(result["email"]["status"], "failed")
+        with database.connect() as db:
+            self.assertEqual(db.execute("SELECT email_client_sent FROM shipments WHERE id = ?", (self.shipment_id,)).fetchone()[0], 0)
+        resent = resend_pickup_email(self.shipment_id, to="ops@fbrc8.com", subject="", note="", attach_packing_list=False, files=[])
+        self.assertEqual(resent["email"]["status"], "sent")
+
+    def test_pickup_without_email(self):
+        result = self.pickup(send_email=False)
+        self.assertEqual((result["package"]["status"], result["email"]["status"]), ("picked_up", "skipped"))
+        self.assertEqual(self.sent, [])
+
+    def test_not_packed_or_not_configured_is_refused(self):
+        self.act(self.shipment_id, "unpack")
+        with self.assertRaises(HTTPException) as caught:
+            self.pickup(send_email=False)
+        self.assertEqual(caught.exception.status_code, 409)
+        self.act(self.shipment_id, "pack")
+        with mock.patch.dict(os.environ, {"SMTP_USER": "", "SMTP_PASSWORD": ""}):
+            self.assertFalse(pickup_email_draft(self.shipment_id)["configured"])
+            with self.assertRaises(HTTPException) as caught:
+                self.pickup(to="ops@fbrc8.com")
+            self.assertEqual(caught.exception.status_code, 422)
+        with self.assertRaises(HTTPException) as caught:
+            resend_pickup_email(self.shipment_id, to="ops@fbrc8.com", subject="", note="", attach_packing_list=False, files=[])
+        self.assertEqual(caught.exception.status_code, 409)
 
 
 if __name__ == "__main__":

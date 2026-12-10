@@ -17,6 +17,7 @@ from reportlab.lib import colors
 from reportlab.lib.enums import TA_JUSTIFY
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas as pdf_canvas
@@ -62,6 +63,7 @@ MARGIN = 56.69291
 CONTENT_W = PAGE_W - 2 * MARGIN
 RIGHT = PAGE_W - MARGIN
 FONTS_DIR = Path(__file__).parent / "assets" / "fonts"
+LOGO_PATH = Path(__file__).parent / "assets" / "thought3d_bulb.png"
 
 
 def _register_fonts() -> dict[str, str]:
@@ -85,7 +87,8 @@ class TscaError(ValueError):
 
 
 def default_date(today: date | None = None) -> str:
-    return (today or date.today()).strftime("%B %Y")
+    """Date printed on the declaration: dd/mm/yyyy, like every date in the app."""
+    return (today or date.today()).strftime("%d/%m/%Y")
 
 
 def default_draft(order: dict[str, Any], lines: list[dict[str, Any]], today: date | None = None) -> dict[str, Any]:
@@ -206,25 +209,13 @@ def _wordmark(c: pdf_canvas.Canvas, x: float, y: float, size: float, font: str, 
     c.drawString(x + c.stringWidth("THOUGHT", font, size), y, "3D")
 
 
-def _bulb(c: pdf_canvas.Canvas, x: float, y: float, scale: float = 0.95) -> None:
-    """The Thought3D bulb icon, as drawn in the template."""
-    c.saveState()
-    c.translate(x, y)
-    c.scale(scale, scale)
-    c.setStrokeColor(ACCENT)
-    c.setLineWidth(2.6)
-    c.setLineCap(1)
-    c.setLineJoin(1)
-    path = c.beginPath()
-    path.moveTo(9, 15)
-    path.curveTo(9, 22, 2, 25, 2, 36)
-    path.curveTo(2, 44.28, 8.72, 51, 17, 51)
-    path.curveTo(25.28, 51, 32, 44.28, 32, 36)
-    path.curveTo(32, 25, 25, 22, 25, 15)
-    c.drawPath(path, stroke=1, fill=0)
-    for x1, y1, x2, y2 in ((10, 40, 24, 40), (17, 40, 17, 15), (9, 15, 25, 15), (10, 10.5, 24, 10.5), (12, 6, 22, 6)):
-        c.line(x1, y1, x2, y2)
-    c.restoreState()
+def _bulb(c: pdf_canvas.Canvas, x: float, y: float, height: float = 49) -> float:
+    """The Thought3D bulb logo (transparent PNG), bottom-left corner at (x, y). Returns its width."""
+    logo = ImageReader(str(LOGO_PATH))
+    width_px, height_px = logo.getSize()
+    width = height * width_px / height_px
+    c.drawImage(logo, x, y, width=width, height=height, mask="auto")
+    return width
 
 
 class _Section(Flowable):
@@ -394,7 +385,7 @@ def _page_decoration(fonts: dict[str, str], draft_mode: bool):
         c.setFillColor(ACCENT)
         c.rect(0, PAGE_H - 5, PAGE_W, 5, stroke=0, fill=1)
         # Brand block.
-        _bulb(c, MARGIN, 756.85)
+        _bulb(c, MARGIN, 757.5)
         _wordmark(c, 94.69, 772.85, 17, f["medium"], GREY)
         c.setFillColor(SOFT)
         c.setFont(f["light"], 7.2)
@@ -426,11 +417,14 @@ def _page_decoration(fonts: dict[str, str], draft_mode: bool):
         c.rect(0, 0, PAGE_W, 85.04, stroke=0, fill=1)
         c.setFillColor(ACCENT)
         c.rect(0, 85.04, PAGE_W, 2, stroke=0, fill=1)
-        _wordmark(c, MARGIN, 59.04, 13, f["medium"], colors.white)
+        # Logo on the left, company block beside it.
+        logo_w = _bulb(c, MARGIN, 22, height=48)
+        text_x = MARGIN + logo_w + 12
+        _wordmark(c, text_x, 59.04, 13, f["medium"], colors.white)
         c.setFillColor(colors.white)
         c.setFont(f["regular"], 8)
-        c.drawString(MARGIN, 41.04, f"{COMPANY['name']}  ·  Reg. {COMPANY['registration']}")
-        c.drawString(MARGIN, 29.04, COMPANY["address"])
+        c.drawString(text_x, 41.04, f"{COMPANY['name']}  ·  Reg. {COMPANY['registration']}")
+        c.drawString(text_x, 29.04, COMPANY["address"])
         for y, key, value in ((63.04, "E", COMPANY["email"]), (50.04, "W", COMPANY["web"]), (37.04, "VAT", COMPANY["vat"])):
             c.setFont(f["regular"], 8)
             c.setFillColor(colors.white)

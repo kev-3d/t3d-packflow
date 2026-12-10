@@ -14,7 +14,7 @@ class PackingSettings:
     """Physical packing rules. The defaults follow the DHL calculator reference app
     (``allowance: .5, gap: 0, rotate: true, caps: true, maxWeight: 20``)."""
 
-    allowance_cm: float = 0.5   # wall allowance on every side of the carton
+    allowance_cm: float = 0.0   # wall allowance on every side of the carton
     gap_cm: float = 0.0         # spacing added to every unit dimension
     use_capacities: bool = True  # enforce the workbook "what fits" capacities
     allow_on_side: bool = True   # off: every product stays upright (a floor quarter turn is still allowed)
@@ -512,6 +512,80 @@ def pack_order(
         }
         for name, label in OBJECTIVES.items()
     ]
+    return result
+
+
+def pack_in_chosen_boxes(
+    item_rows: list[dict[str, Any]], box_rows: list[dict[str, Any]], chosen_ids: list[int],
+    objective: str = DEFAULT_OBJECTIVE, dhl_zone: int | None = None,
+    settings: PackingSettings | None = None,
+) -> dict[str, Any]:
+    """Pack the whole order in the box types the user chose, one per carton (``chosen_ids``).
+
+    The largest chosen cartons are filled first so they absorb as much as they can; a chosen
+    carton left empty is dropped, and units that no chosen carton holds go into extra cartons
+    picked by the recommended logic (fewest boxes). The plan is verified like any other.
+    ``box_choice`` in the result tells what was dropped or added.
+    """
+    if objective not in OBJECTIVES:
+        raise ValueError(f"Unknown packing objective {objective!r}.")
+    settings = settings or PackingSettings()
+    units = build_units(item_rows, settings.allow_on_side)
+    specs = build_specs(box_rows, settings.max_parcel_kg)
+    by_id = {spec.id: spec for spec in specs}
+    missing = [box_id for box_id in chosen_ids if box_id not in by_id]
+    if missing:
+        raise ValueError(f"Unknown box types: {missing}.")
+    chosen = [by_id[box_id] for box_id in chosen_ids]
+    packer = _Packer(specs, settings)
+
+    remaining = list(units)
+    filled: dict[int, PackedBox] = {}
+    for position in sorted(range(len(chosen)), key=lambda index: (-chosen[index].volume, index)):
+        if not remaining:
+            break
+        box = packer.simulate(chosen[position], remaining)
+        if box.placements:
+            filled[position] = box
+            packed = {placement.unit.uid for placement in box.placements}
+            remaining = [unit for unit in remaining if unit.uid not in packed]
+    plan = [filled[position] for position in range(len(chosen)) if position in filled]  # the user's order
+    removed = [position for position in range(len(chosen)) if position not in filled]
+
+    zone = dhl_zone if dhl_zone in range(1, 7) else None
+    extra: list[PackedBox] = []
+    if remaining:
+        options = []
+        for candidate, left in _candidate_plans(remaining, specs, settings):
+            if not verify_plan(candidate, left, remaining, settings):
+                options.append((candidate, left))
+        options = options or _candidate_plans(remaining, specs, settings)
+        extra, remaining = min(
+            options, key=lambda entry: (len(entry[1]), _objective_key("fewest_boxes", _plan_metrics(entry[0], zone))))
+
+    full_plan = plan + extra
+    issues = verify_plan(full_plan, remaining, units, settings)
+    result = _serialize_plan(full_plan, remaining, len(units))
+    result["objective"] = objective
+    result["objective_label"] = OBJECTIVES[objective]
+    result["dhl_zone"] = zone or DEFAULT_DHL_ZONE
+    result["dhl_zone_assumed"] = zone is None
+    result["settings"] = asdict(settings)
+    result["search"] = {"complete": True, "note": "Packed in the box types chosen by the user."}
+    result["verification"] = {"passed": not issues, "issues": issues, "candidates_checked": 1,
+                              "candidates_rejected": int(bool(issues))}
+    result["box_choice"] = {
+        "requested": [{"id": spec.id, "code": spec.code, "name": spec.name} for spec in chosen],
+        "box_types": [box.spec.id for box in full_plan],
+        "removed": [{"position": position + 1, "code": chosen[position].code} for position in removed],
+        "added": [{"code": box.spec.code, "name": box.spec.name} for box in extra],
+    }
+    if issues:
+        result["suggestions"].insert(0, {
+            "type": "warning",
+            "title": "Layout failed verification",
+            "detail": "; ".join(sorted(set(issues))[:3]) + ". Review the plan before packing.",
+        })
     return result
 
 

@@ -2,6 +2,7 @@ import { Input } from './ui/input'
 import { Trash2 } from 'lucide-react'
 import type { OrderItem, Product } from '../types'
 import { fieldId, packingState, type DraftItem, type ReviewIssue } from '../review'
+import { DateInput } from './ui/date-input'
 
 interface Props {
   item: DraftItem; index: number; original?: OrderItem; catalog?: Product[]; issues: ReviewIssue[]; busy: boolean
@@ -32,7 +33,7 @@ export function ReviewProductRow({ item, index, original, catalog, issues, busy,
       <label className="product-description"><span>Description *</span><Input {...attributes('description')} disabled={busy} value={item.description} onChange={e => onChange({ description: e.target.value })} /></label>
       <label><span>Quantity *</span><Input {...attributes('quantity')} disabled={busy} type="number" min="1" step="1" value={item.quantity} onChange={e => number('quantity', e.target.value)} /></label>
       <label><span>Unit price</span><Input {...attributes('unit_price')} disabled={busy} type="number" min="0" step="0.01" value={item.unit_price} onChange={e => number('unit_price', e.target.value)} /></label>
-      <label><span>Requested date</span><Input {...attributes('requested_date')} disabled={busy} type="date" value={item.requested_date} onChange={e => onChange({ requested_date: e.target.value })} /></label>
+      <label><span>Requested date</span><DateInput {...attributes('requested_date')} disabled={busy} value={item.requested_date} onChange={value => onChange({ requested_date: value })} /></label>
       <label><span>Tax label</span><Input {...attributes('tax_label')} disabled={busy} value={item.tax_label} onChange={e => onChange({ tax_label: e.target.value })} /></label>
       <label><span>Discount (%)</span><Input {...attributes('discount_percent')} disabled={busy} type="number" min="0" max="100" step="0.01" value={item.discount_percent} onChange={e => number('discount_percent', e.target.value)} /></label>
       <label><span>Line amount</span><Input {...attributes('amount')} disabled={busy} type="number" min="0" step="0.01" value={item.amount} onChange={e => number('amount', e.target.value)} /></label>

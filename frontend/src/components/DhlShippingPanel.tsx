@@ -2,8 +2,10 @@ import { AlertTriangle, Check, LoaderCircle, Truck } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import { Input } from './ui/input'
-import { canAutoQuote, demandFor, formatMoney, fuelFor, initialInputs, numberOrNull, quotePayload, todayIso } from '../dhlShipping'
+import { canAutoQuote, demandFor, formatMoney, fuelFor, initialInputs, isEuVat, numberOrNull, quotePayload, todayIso, withVatRule } from '../dhlShipping'
 import type { DetectedDestination, DhlConfig, SavedShippingQuote, ShippingQuoteInputs } from '../types'
+import { DateInput } from './ui/date-input'
+import { formatDate } from '../dates'
 
 /** Summary of the panel's quote, for the "DHL rate" KPI card. */
 export interface DhlRateStatus {
@@ -102,7 +104,8 @@ export function DhlShippingPanel({ orderId, planId, orderCurrency, onStatus }: P
   const weeks = config.surcharges.fuel.weeks
   // Fuel weeks are refreshed automatically from DHL's surcharge page; show where and when they came from.
   const fuelOrigin = config.surcharges.fuel.source === 'DHL website' ? ` Source: DHL website, checked ${config.surcharges.fuel.imported_on ?? '—'}.` : ''
-  const set = (patch: Partial<ShippingQuoteInputs>) => { setInputs({ ...inputs, ...patch }); setError('') }
+  const set = (patch: Partial<ShippingQuoteInputs>) => { setInputs(withVatRule(config, { ...inputs, ...patch }, inputs.destination)); setError('') }
+  const vatApplies = !inputs.destination || isEuVat(config, inputs.destination)
   const fuelValue = inputs.fuel_source === 'manual' ? inputs.fuel_pct : fuelWeek?.pct
   const demandValue = inputs.demand_source === 'manual' ? inputs.demand_per_kg : (inputs.destination ? demand.perKg : null)
   const result = quote?.result
@@ -129,7 +132,7 @@ export function DhlShippingPanel({ orderId, planId, orderCurrency, onStatus }: P
                 : 'No destination country found in the PO. Select it manually.'}
             </small> */}
           </label>
-          <label><span>Shipment date</span><Input type="date" max={config.meta.valid_to} value={inputs.shipment_date} onChange={e => set({ shipment_date: e.target.value })} /></label>
+          <label><span>Shipment date</span><DateInput max={config.meta.valid_to} value={inputs.shipment_date} onChange={value => set({ shipment_date: value })} /></label>
           <label><span>Delivery service</span>
             <select value={inputs.service} onChange={e => set({ service: e.target.value as ShippingQuoteInputs['service'] })}>
               {config.services.map(s => <option key={s.id} value={s.id}>{s.label}{s.premium_eur ? ` (+${s.premium_eur.toFixed(2)} EUR)` : ''}</option>)}
@@ -145,7 +148,9 @@ export function DhlShippingPanel({ orderId, planId, orderCurrency, onStatus }: P
           <label><span>GoGreen Plus (€/kg)</span><Input type="number" min="0" step="0.01" value={inputs.gogreen_per_kg ?? ''} onChange={e => set({ gogreen_per_kg: numberOrNull(e.target.value) })} /></label>
           <label><span>Fuel surcharge (%)</span><Input type="number" min="0" step="0.01" readOnly={inputs.fuel_source !== 'manual'} className={inputs.fuel_source !== 'manual' ? 'dhl-readonly' : ''} value={fuelValue ?? ''} onChange={e => set({ fuel_pct: numberOrNull(e.target.value) })} /></label>
           <label><span>Demand surcharge (€/kg)</span><Input type="number" min="0" step="0.01" readOnly={inputs.demand_source !== 'manual'} className={inputs.demand_source !== 'manual' ? 'dhl-readonly' : ''} value={demandValue ?? ''} onChange={e => set({ demand_per_kg: numberOrNull(e.target.value) })} /></label>
-          <label><span>VAT (%)</span><Input type="number" min="0" max="100" step="0.01" value={inputs.vat_pct ?? ''} onChange={e => set({ vat_pct: numberOrNull(e.target.value) })} /></label>
+          <label><span>VAT (%)</span><Input type="number" min="0" max="100" step="0.01" readOnly={!vatApplies} className={vatApplies ? '' : 'dhl-readonly'} value={vatApplies ? inputs.vat_pct ?? '' : 0} onChange={e => set({ vat_pct: numberOrNull(e.target.value) })} />
+            {!vatApplies && <small>Export outside the EU: VAT 0%.</small>}
+          </label>
         </div>
         <div className="dhl-grid dhl-grid--2">
           <label><span>Fuel rate source</span>
@@ -191,7 +196,7 @@ export function DhlShippingPanel({ orderId, planId, orderCurrency, onStatus }: P
             {stale && !busy && <p className="dhl-warning" role="status"><AlertTriangle size={15} /> The packing plan changed after this quote was saved.</p>}
             <div className="dhl-result__head">
               <div><span>Estimated DHL cost</span><strong>{formatMoney(result.total, result.currency)}</strong></div>
-              <p>{result.service_label} · {result.destination.name} (zone {result.destination.zone}) · {result.shipment_date} · tariff weight {result.tariff_weight_kg} kg{orderCurrency !== result.currency ? ` · calculated in ${result.currency}, order is in ${orderCurrency}` : ''}</p>
+              <p>{result.service_label} · {result.destination.name} (zone {result.destination.zone}) · {formatDate(result.shipment_date)} · tariff weight {result.tariff_weight_kg} kg{orderCurrency !== result.currency ? ` · calculated in ${result.currency}, order is in ${orderCurrency}` : ''}</p>
             </div>
             <table className="dhl-table">
               <thead><tr><th>Box</th><th>Dimensions (cm)</th><th>Actual kg</th><th>Volumetric kg</th><th>Chargeable kg</th><th>Handling</th></tr></thead>

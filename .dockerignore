@@ -24,3 +24,6 @@ docs
 *.md
 docker-compose*.yml
 compose*.yml
+seed
+dist
+deploy

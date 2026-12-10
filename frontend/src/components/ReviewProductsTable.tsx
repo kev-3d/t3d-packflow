@@ -1,18 +1,24 @@
 import { columnVisibilityFeature, createColumnHelper, tableFeatures, useTable } from '@tanstack/react-table'
 import { Trash2 } from 'lucide-react'
 import { useMemo, useRef } from 'react'
+import { catalogPrice, displaySku } from '../manualOrder'
+import type { Product } from '../types'
+import { ProductCombobox } from './ProductCombobox'
 import { fieldId, type DraftItem, type ReviewIssue } from '../review'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './ui/table'
 
 const NA = 'N.A'
-const INTERNAL_CODE = /^PRODUCT-[0-9A-F]{10}$/
 const features = tableFeatures({ columnVisibilityFeature })
 const columnHelper = createColumnHelper<typeof features, DraftItem>()
 
 interface Props {
   items: DraftItem[]
+  /** Catalog for the description dropdown (same picker as New order → Manual); empty = free text only. */
+  products: Product[]
+  /** Order currency: picking a product fills its catalog price (MSRP) in it. */
+  currency: string
   issues: ReviewIssue[]
   busy: boolean
   onChange: (index: number, patch: Partial<DraftItem>) => void
@@ -22,10 +28,10 @@ interface Props {
 type NumericField = 'quantity' | 'unit_price' | 'amount'
 
 /** Editable shadcn data table for the order's line items. Empty values show "N.A". */
-export function ReviewProductsTable({ items, issues, busy, onChange, onRemove }: Props) {
+export function ReviewProductsTable({ items, products, currency, issues, busy, onChange, onRemove }: Props) {
   // Columns are built once so cell inputs keep focus while typing; the latest props are read from this ref.
-  const latest = useRef({ items, issues, busy, onChange, onRemove })
-  latest.current = { items, issues, busy, onChange, onRemove }
+  const latest = useRef({ items, products, currency, issues, busy, onChange, onRemove })
+  latest.current = { items, products, currency, issues, busy, onChange, onRemove }
 
   const columns = useMemo(() => {
     const invalid = (index: number, field: string) => latest.current.issues.some(issue => issue.kind === 'error' && issue.field === `items.${index}.${field}`)
@@ -43,11 +49,28 @@ export function ReviewProductsTable({ items, issues, busy, onChange, onRemove }:
       }
       latest.current.onChange(index, patch)
     }
+    // Picking a catalog product fills its exact name, its SKU and, when the catalog has one in the order
+    // currency, its price; the quantity is kept. Focus moves on to the quantity.
+    const pickProduct = (index: number, product: Product) => {
+      const item = latest.current.items[index]
+      const price = catalogPrice(product, latest.current.currency)
+      const patch: Partial<DraftItem> = { description: product.name, sku_raw: displaySku(product.sku) || item.sku_raw }
+      if (price !== null) {
+        patch.unit_price = price
+        patch.amount = item.quantity * price * (1 - (item.discount_percent || 0) / 100)
+      }
+      latest.current.onChange(index, patch)
+      const quantity = document.getElementById(fieldId(`items.${index}.quantity`)) as HTMLInputElement | null
+      quantity?.select()
+    }
     return columnHelper.columns([
       columnHelper.display({
         id: 'description',
         header: 'Description',
-        cell: ({ row }) => <Input {...inputProps(row.index, 'description')} aria-label={`Description, line ${row.index + 1}`} placeholder={NA} value={row.original.description} onChange={e => latest.current.onChange(row.index, { description: e.target.value })} />,
+        cell: ({ row }) => <ProductCombobox {...inputProps(row.index, 'description')} aria-label={`Description, line ${row.index + 1}`}
+          placeholder={latest.current.products.length ? 'Search by name or SKU' : NA} value={row.original.description}
+          products={latest.current.products} currency={latest.current.currency} sku={row.original.sku_raw ?? undefined}
+          onChange={text => latest.current.onChange(row.index, { description: text })} onSelect={product => pickProduct(row.index, product)} />,
       }),
       columnHelper.display({
         id: 'quantity',
@@ -70,7 +93,7 @@ export function ReviewProductsTable({ items, issues, busy, onChange, onRemove }:
         cell: ({ row }) => {
           const catalogSku = row.original.sku?.trim()
           // Catalog records without a real SKU get a generated internal code; that is not shown as a SKU.
-          const sku = row.original.sku_raw?.trim() || (catalogSku && !INTERNAL_CODE.test(catalogSku) ? catalogSku : '')
+          const sku = row.original.sku_raw?.trim() || displaySku(catalogSku)
           return sku ? <span className="review-products-sku">{sku}</span> : <span className="review-products-na">{NA}</span>
         },
       }),

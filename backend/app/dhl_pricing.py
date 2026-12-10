@@ -29,6 +29,16 @@ SERVICES = {
     "premium_0900": "Express 9:00",
 }
 RATE_SOURCES = ("dhl", "manual")
+# EU VAT territory: the 27 member states (rate-card codes) plus Monaco, which is inside the
+# French VAT area. The Canary Islands (IC) are outside the EU VAT area, so they count as export.
+EU_VAT_AREA = frozenset(
+    "AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE MC".split()
+)
+
+
+def is_eu_vat(code: str) -> bool:
+    """True when VAT applies: the destination is inside the EU VAT area. Exports outside it are zero-rated."""
+    return code in EU_VAT_AREA
 EPS = 1e-9
 
 
@@ -146,6 +156,9 @@ def resolve_rates(inputs: dict[str, Any], surcharges: dict[str, Any], day: date,
         if float(value) < 0 or (value_key == "vat_pct" and float(value) > 100):
             raise PricingError(f"Invalid {value_key.replace('_', ' ')}.")
         resolved[value_key] = float(value)
+    resolved["vat_applies"] = is_eu_vat(destination)
+    if not resolved["vat_applies"]:
+        resolved["vat_pct"] = 0.0  # Export outside the EU: zero-rated, whatever was entered.
     return resolved
 
 

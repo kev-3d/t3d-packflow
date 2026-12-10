@@ -28,7 +28,7 @@
         "backend"
       ],
       "env": {
-        "CLERK_AUTHORIZED_PARTIES": "http://localhost:5175"
+        "CLERK_AUTHORIZED_PARTIES": "http://localhost:5175,http://localhost:5176,http://localhost:5177,http://localhost:5178"
       },
       "port": 8003
     },

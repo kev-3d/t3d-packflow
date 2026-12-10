@@ -161,3 +161,15 @@ test('pickups only on weekdays: weekends are skipped unless a package is already
   const onSaturday = [packageFromApi({ ...row({ status: 'packed' }), pickup_date: '2026-11-28' })]
   assert.deepEqual(days(onSaturday), ['Today', 'Tomorrow', 'Monday', 'Tuesday', 'Wednesday', 'Thursday'])
 })
+
+test('pickup e-mail attachments follow the server limits', () => {
+  const limits = { max_files: 3, max_bytes: 1000, extensions: ['.pdf', '.png'] }
+  assert.equal(model.attachmentProblem([{ name: 'a.PDF', size: 10 }], limits), null)
+  assert.match(model.attachmentProblem([{ name: 'run.exe', size: 10 }], limits), /not allowed/)
+  assert.match(model.attachmentProblem([{ name: 'a.pdf', size: 0 }], limits), /empty/)
+  assert.match(model.attachmentProblem([{ name: 'a.pdf', size: 600 }, { name: 'b.png', size: 600 }], limits), /too large/)
+  // The packing list added by the server counts toward the file limit.
+  assert.match(model.attachmentProblem([{ name: 'a.pdf', size: 1 }, { name: 'b.pdf', size: 1 }, { name: 'c.pdf', size: 1 }], limits, 1), /at most 3/)
+  assert.equal(model.formatBytes(2048), '2 KB')
+  assert.equal(model.formatBytes(3 * 1024 * 1024), '3.0 MB')
+})

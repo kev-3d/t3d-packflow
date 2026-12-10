@@ -9,6 +9,8 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import cm
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 
+from .shipping_docs import format_date, format_datetime
+
 
 def render_analysis_pdf(order: dict[str, Any]) -> bytes:
     result = order["plan"]["result"]
@@ -47,9 +49,9 @@ def render_analysis_pdf(order: dict[str, Any]) -> bytes:
     story = [para("PACKFLOW", "Title"), para("Final packing analysis", "Heading1"),
              para(f"Order {order['order_number']} | Plan #{order['plan']['id']}", "Heading2")]
     info = [("Customer", order["client"]), ("Supplier", order["vendor"] or "Pending"),
-            ("Order date", order["order_date"]), ("Requested date", order["requested_date"]),
+            ("Order date", format_date(order["order_date"])), ("Requested date", format_date(order["requested_date"])),
             ("Delivery address", order["delivery_address"] or "Pending"),
-            ("Calculated", order["plan"]["created_at"]), ("Currency", order["currency"])]
+            ("Calculated", format_datetime(order["plan"]["created_at"])), ("Currency", order["currency"])]
     story.append(table([["Field", "Value"], *info], [width*.27, width*.73]))
     story.extend([Spacer(1, 12), para("Result", "Heading2"),
                   table([["Boxes", "Units", "Utilization", "Gross weight", "Available space"],

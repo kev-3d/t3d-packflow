@@ -7,6 +7,7 @@ from app.packing import (
     PackingSettings,
     Placement,
     Unit,
+    pack_in_chosen_boxes,
     pack_order,
     place_unit,
     simulate_box,
@@ -164,3 +165,49 @@ class ReferenceCapacityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChosenBoxesTests(unittest.TestCase):
+    """Changing the box type of one carton repacks the order in the chosen cartons."""
+
+    def setUp(self):
+        # S holds 4 units of 10 cm, M holds 12, L holds 24.
+        self.boxes = [box(1, (20, 20, 10), max_weight=50), box(2, (30, 20, 20), max_weight=50),
+                      box(3, (40, 30, 20), max_weight=50)]
+        self.items = [item(quantity=16, weight=0.2)]
+
+    def packed_units(self, result):
+        return sum(len(entry["placements"]) for entry in result["boxes"])
+
+    def test_a_larger_chosen_box_absorbs_the_others_and_empty_boxes_are_removed(self):
+        result = pack_in_chosen_boxes(self.items, self.boxes, [1, 3], settings=EXACT)  # box 2 changed to L
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual([entry["box_type_id"] for entry in result["boxes"]], [3])
+        self.assertEqual(result["box_choice"]["removed"], [{"position": 1, "code": "B1"}])
+        self.assertEqual(result["box_choice"]["added"], [])
+        self.assertTrue(result["verification"]["passed"])
+
+    def test_a_smaller_chosen_box_moves_the_overflow_to_the_other_chosen_boxes(self):
+        result = pack_in_chosen_boxes(self.items, self.boxes, [2, 1], settings=EXACT)  # 12 + 4 = 16
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual([entry["box_type_id"] for entry in result["boxes"]], [2, 1])
+        self.assertEqual(self.packed_units(result), 16)
+        self.assertTrue(result["verification"]["passed"])
+
+    def test_what_the_chosen_boxes_cannot_hold_goes_into_extra_boxes(self):
+        result = pack_in_chosen_boxes(self.items, self.boxes, [1, 1], settings=EXACT)  # 8 of 16 fit
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(self.packed_units(result), 16)
+        self.assertEqual(len(result["box_choice"]["added"]), 1)
+        self.assertEqual([entry["box_type_id"] for entry in result["boxes"]][:2], [1, 1])
+        self.assertTrue(result["verification"]["passed"])
+
+    def test_a_box_too_small_for_any_product_is_dropped(self):
+        boxes = self.boxes + [box(9, (5, 5, 5), max_weight=50)]
+        result = pack_in_chosen_boxes(self.items, boxes, [3, 9], settings=EXACT)
+        self.assertEqual([entry["box_type_id"] for entry in result["boxes"]], [3])
+        self.assertEqual(result["box_choice"]["removed"], [{"position": 2, "code": "B9"}])
+
+    def test_unknown_box_types_are_rejected(self):
+        with self.assertRaises(ValueError):
+            pack_in_chosen_boxes(self.items, self.boxes, [1, 99], settings=EXACT)

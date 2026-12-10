@@ -90,3 +90,65 @@ def notify_plan_ready(order: dict[str, Any], sender: Sender = _post_json) -> str
         logger.warning("Slack rejected notification for order %s: %s", order.get("order_number"), response.get("error"))
         return "failed"
     return "sent"
+
+
+# ---------- Checklist: a package was marked as packed ----------
+
+_SLOT_LABELS = {"morning": "Morning", "afternoon": "Afternoon"}
+
+
+def _display_date(value: str | None) -> str:
+    """"2026-12-04" -> "04/12/2026" (dates are shown as dd/mm/yyyy); other text unchanged."""
+    parts = (value or "")[:10].split("-")
+    return f"{parts[2]}/{parts[1]}/{parts[0]}" if len(parts) == 3 and all(p.isdigit() for p in parts) else (value or "")
+
+
+def build_packed_message(package: dict[str, Any]) -> dict[str, Any]:
+    """Block Kit message for the packing channel: the package is packed and ready to be collected.
+
+    ``package`` is the checklist package as returned by ``GET /api/checklist`` (po, customer, destination,
+    items, boxes, carrier, tracking, pickup_date, pickup_slot).
+    """
+    po = package.get("po") or "—"
+    title = f"✅ {po} packed — ready for pickup"
+    boxes = [box for box in (package.get("boxes") or []) if box]
+    pickup = _display_date(package.get("pickup_date"))
+    if pickup and package.get("pickup_slot"):
+        pickup = f"{pickup} · {_SLOT_LABELS.get(package['pickup_slot'], package['pickup_slot'])}"
+    carrier = " · ".join(part for part in (package.get("carrier"), package.get("tracking")) if part)
+    blocks: list[dict[str, Any]] = [
+        {"type": "header", "text": {"type": "plain_text", "text": title[:150], "emoji": True}},
+        {"type": "section", "fields": [
+            {"type": "mrkdwn", "text": f"*Client:*\n{package.get('customer') or '—'}"},
+            {"type": "mrkdwn", "text": f"*Destination:*\n{package.get('destination') or '—'}"},
+            {"type": "mrkdwn", "text": f"*Boxes:*\n{len(boxes)}" + (f" ({', '.join(boxes)})" if boxes else "")},
+            {"type": "mrkdwn", "text": f"*Units:*\n{package.get('items') or '—'}"},
+            {"type": "mrkdwn", "text": f"*Carrier / tracking:*\n{carrier or '—'}"},
+            {"type": "mrkdwn", "text": f"*Pickup:*\n{pickup or 'Not scheduled yet'}"},
+        ]},
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": "The package is packed and waiting to be collected."}]},
+    ]
+    return {"text": title, "blocks": blocks}
+
+
+def notify_package_packed(package: dict[str, Any], sender: Sender = _post_json) -> str:
+    """Tell the packing channel a package is packed. Returns 'sent', 'skipped' (not configured) or 'failed'."""
+    webhook = os.getenv("SLACK_WEBHOOK_URL", "").strip()
+    token = os.getenv("SLACK_BOT_TOKEN", "").strip()
+    channel = os.getenv("SLACK_CHANNEL_ID", "").strip()
+    message = build_packed_message(package)
+    try:
+        if webhook:
+            response = sender(webhook, message, {})
+        elif token and channel:
+            response = sender("https://slack.com/api/chat.postMessage", {"channel": channel, **message},
+                              {"Authorization": f"Bearer {token}"})
+        else:
+            return "skipped"
+    except Exception as error:  # Network/HTTP errors must never break the checklist.
+        logger.warning("Slack packed notification failed for %s: %s", package.get("po"), error)
+        return "failed"
+    if not response.get("ok"):
+        logger.warning("Slack rejected packed notification for %s: %s", package.get("po"), response.get("error"))
+        return "failed"
+    return "sent"

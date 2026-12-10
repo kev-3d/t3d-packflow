@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from . import dhl_pricing
 from .database import (
+    apply_price_list_skus,
     Database,
     DatabaseError,
     IntegrityError,
@@ -40,13 +41,16 @@ from .extraction import (
 )
 from .packing import DEFAULT_OBJECTIVE as DEFAULT_PACKING_OBJECTIVE
 from .packing import OBJECTIVES as PACKING_OBJECTIVES
-from .packing import PackingSettings, fill_existing_plan, pack_order
+from .packing import PackingSettings, fill_existing_plan, pack_in_chosen_boxes, pack_order
+from .product_images import MAX_UPLOAD_BYTES as MAX_IMAGE_UPLOAD_BYTES
+from .product_images import ProductImageError, store_product_image
 from .requirements_routes import requirements_note_for, router as requirements_router
 from .checklist_routes import router as checklist_router
+from .packing_list_routes import router as packing_list_router
 from .shipments_routes import ensure_order_shipment, router as shipments_router
 from .labels import render_box_labels_pdf
 from .reports import render_analysis_pdf
-from .shipping_docs import DEFAULT_EXPORTER, build_shipment, render_packing_list_pdf
+from .shipping_docs import DEFAULT_EXPORTER, build_shipment, format_date, render_packing_list_pdf
 from . import tsca
 from .naming import normalize_product_name
 from .auth import User, bootstrap_admins, configuration_problems, current_user, require_admin
@@ -59,6 +63,9 @@ logger = logging.getLogger("packflow")
 
 class ProductPayload(BaseModel):
     name: str
+    # Supplier SKU (e.g. MO2016). On create, omitted: a known price-list product gets its SKU
+    # automatically and any other product an internal code. On update, omitted: kept; blank: cleared.
+    sku: str | None = Field(default=None, max_length=64)
     length_cm: float = Field(gt=0)
     width_cm: float = Field(gt=0)
     height_cm: float = Field(gt=0)
@@ -71,6 +78,24 @@ class ProductPayload(BaseModel):
     ean: str | None = Field(default=None, max_length=32)
     tsca_name: str | None = Field(default=None, max_length=500)
     tsca_description: str | None = Field(default=None, max_length=4000)
+    # Catalog list prices (reference only). Omitted: kept on update; null: cleared.
+    price_usd: float | None = Field(default=None, ge=0)
+    price_eur: float | None = Field(default=None, ge=0)
+    reseller_price_usd: float | None = Field(default=None, ge=0)
+    reseller_price_eur: float | None = Field(default=None, ge=0)
+
+
+PRICE_FIELDS = ("price_usd", "price_eur", "reseller_price_usd", "reseller_price_eur")
+
+
+def _save_product_prices(db: Database, product_id: int, payload: ProductPayload) -> None:
+    """Write the price fields the payload sent (an omitted field keeps its stored value)."""
+    sent = [field for field in PRICE_FIELDS if field in payload.model_fields_set]
+    if sent:
+        db.execute(
+            f"UPDATE products SET {', '.join(f'{field} = ?' for field in sent)} WHERE id = ?",
+            (*(getattr(payload, field) for field in sent), product_id),
+        )
 
 
 class BoxPayload(BaseModel):
@@ -90,6 +115,8 @@ class BoxPayload(BaseModel):
 
 class OrderItemPayload(BaseModel):
     sku_raw: str = ""
+    # EAN read from the document; used only to link the line to a catalog product (not stored).
+    ean: str = Field(default="", max_length=32)
     description: str
     quantity: int = Field(gt=0)
     unit_price: float = Field(default=0, ge=0)
@@ -222,6 +249,25 @@ def _match_by_family_and_variant(
     return None
 
 
+def _find_product_for_line(db: Database, description: str, sku: str = "", ean: str = "") -> Any | None:
+    """The catalog product of an order line: by its SKU, else its EAN, else its description.
+
+    A document that prints the supplier SKU ("MF2019") or EAN links reliably even when its product
+    wording ("Magigoo Pro Flex") differs from the catalog name.
+    """
+    code = (sku or "").strip()
+    if code:
+        row = db.execute("SELECT id, name FROM products WHERE active = 1 AND upper(sku) = upper(?)", (code,)).fetchone()
+        if row:
+            return row
+    barcode = (ean or "").strip()
+    if barcode:
+        row = db.execute("SELECT id, name FROM products WHERE active = 1 AND ean = ?", (barcode,)).fetchone()
+        if row:
+            return row
+    return _find_product_by_description(db, description)
+
+
 def _find_product_by_description(
     db: Database, description: str
 ) -> Any | None:
@@ -287,9 +333,9 @@ def _find_product_by_description(
 
 def _relink_order_items(db: Database, order_id: int) -> None:
     for item in db.execute(
-        "SELECT id, description FROM order_items WHERE order_id = ?", (order_id,)
+        "SELECT id, description, sku_raw FROM order_items WHERE order_id = ?", (order_id,)
     ).fetchall():
-        product = _find_product_by_description(db, item["description"])
+        product = _find_product_for_line(db, item["description"], item["sku_raw"] or "")
         db.execute(
             "UPDATE order_items SET product_id = ? WHERE id = ?",
             (product["id"] if product else None, item["id"]),
@@ -299,7 +345,7 @@ def _relink_order_items(db: Database, order_id: int) -> None:
 def _insert_order_item(
     db: Database, order_id: int, item: OrderItemPayload, position: int
 ) -> None:
-    product = _find_product_by_description(db, item.description)
+    product = _find_product_for_line(db, item.description, item.sku_raw, item.ean)
     db.execute(
         """
         INSERT INTO order_items
@@ -455,10 +501,48 @@ def _current_objective(db: Database, order_id: int) -> str:
     return objective if objective in PACKING_OBJECTIVES else DEFAULT_PACKING_OBJECTIVE
 
 
+def _current_manual_box(db: Database, order_id: int) -> int | None:
+    """Box type the user chose by hand for the order's latest plan, if any."""
+    plan = latest_plan(db, order_id)
+    manual = ((plan or {}).get("result") or {}).get("manual_box") or {}
+    return int(manual["id"]) if isinstance(manual.get("id"), int) else None
+
+
+def _current_box_choice(db: Database, order_id: int) -> list[int] | None:
+    """Box types chosen carton by carton for the order's latest plan, if any."""
+    plan = latest_plan(db, order_id)
+    choice = ((plan or {}).get("result") or {}).get("box_choice") or {}
+    box_types = choice.get("box_types")
+    return [int(box_id) for box_id in box_types] if isinstance(box_types, list) and box_types else None
+
+
+def _box_choice_note(choice: dict[str, Any]) -> str:
+    parts = ["The order was repacked in the boxes chosen for each carton."]
+    if choice["removed"]:
+        count = len(choice["removed"])
+        parts.append(f"{count} box{'es' if count > 1 else ''} ({', '.join(entry['code'] for entry in choice['removed'])}) "
+                     f"{'were' if count > 1 else 'was'} no longer needed and {'were' if count > 1 else 'was'} removed.")
+    if choice["added"]:
+        count = len(choice["added"])
+        parts.append(f"{count} extra box{'es' if count > 1 else ''} ({', '.join(entry['code'] for entry in choice['added'])}) "
+                     f"{'were' if count > 1 else 'was'} added because the chosen boxes cannot hold everything.")
+    parts.append("Pick a packing goal to go back to the recommended boxes.")
+    return " ".join(parts)
+
+
 def _run_plan(db: Database, order_id: int, objective: str | None = None,
-              repack_additions: bool = True, allowance_cm: float | None = None) -> dict[str, Any]:
+              repack_additions: bool = True, allowance_cm: float | None = None,
+              box_type_id: int | None = None, box_types: list[int] | None = None) -> dict[str, Any]:
     """``allowance_cm``: wall clearance per side; omitted, the order keeps the one of its
-    latest plan, and a first plan uses the packing_allowance_cm setting (0.5 cm by default)."""
+    latest plan, and a first plan uses the packing_allowance_cm setting (0 cm by default).
+
+    ``box_type_id``: pack the whole order in that box type only (the user's own choice). An
+    explicit ``objective`` goes back to the recommended plans; with neither, the order keeps
+    the choice of its latest plan."""
+    if box_types is None and box_type_id is None and objective is None:
+        box_types = _current_box_choice(db, order_id)
+    if box_types is None and box_type_id is None and objective is None:
+        box_type_id = _current_manual_box(db, order_id)
     if allowance_cm is None:
         allowance_cm = _current_allowance(db, order_id)
     elif not 0 <= allowance_cm <= MAX_ALLOWANCE_CM:
@@ -498,20 +582,52 @@ def _run_plan(db: Database, order_id: int, objective: str | None = None,
     if allowance_cm is not None:
         settings = dataclasses.replace(settings, allowance_cm=float(allowance_cm))
     result = pack_order(primary_items, boxes, objective, zone, settings)
+    pack_boxes = boxes
+    if box_type_id is not None:
+        pack_boxes = [box for box in boxes if int(box["id"]) == int(box_type_id)]
+        if not pack_boxes:
+            raise HTTPException(422, "The selected box type does not exist or is not active.")
+        recommended = result
+        chosen = pack_boxes[0]
+        result = pack_order(primary_items, pack_boxes, objective, zone, settings)
+        # Keep the recommended plans so the user can switch back; none of them is in use.
+        result["options"] = [{**option, "selected": False} for option in recommended["options"]]
+        result["manual_box"] = {"id": int(chosen["id"]), "code": chosen["code"], "name": chosen["name"]}
+        result["suggestions"].insert(0, {
+            "type": "info",
+            "title": "Box chosen manually",
+            "detail": f"The whole order is packed in {chosen['name']} boxes. Pick a packing goal to go back to the recommended boxes.",
+        })
+    if box_types is not None and box_type_id is None:
+        active_ids = {int(box["id"]) for box in boxes}
+        unknown = [box_id for box_id in box_types if box_id not in active_ids]
+        if not box_types or unknown:
+            raise HTTPException(422, "Every chosen box must be an active box type.")
+        recommended = result
+        result = pack_in_chosen_boxes(primary_items, boxes, box_types, objective, zone, settings)
+        # Keep the recommended plans so the user can switch back; none of them is in use.
+        result["options"] = [{**option, "selected": False} for option in recommended["options"]]
+        result["suggestions"].insert(0, {"type": "info", "title": "Boxes chosen by hand",
+                                         "detail": _box_choice_note(result["box_choice"])})
     if additions:
         if result["status"] != "complete":
             raise HTTPException(422, "The original order does not fit. Review the additional products.")
         base = result
         result = fill_existing_plan(base, items, additions)
         # Additions go into the existing boxes, so the objective comparison still applies.
-        for key in ("objective", "objective_label", "dhl_zone", "dhl_zone_assumed", "options", "settings", "search"):
-            result[key] = base[key]
+        for key in ("objective", "objective_label", "dhl_zone", "dhl_zone_assumed", "options", "settings", "search", "manual_box", "box_choice"):
+            if key in base:
+                result[key] = base[key]
         if result["status"] != "complete":
             if not repack_additions:
                 raise HTTPException(422, "The additional products do not fit in the original order’s boxes.")
             # Added products accepted under earlier packing rules may no longer fit the
             # original cartons (wall allowance, full support, workbook capacities).
-            result = pack_order(items, boxes, objective, zone, settings)
+            repacked = pack_order(items, pack_boxes, objective, zone, settings)
+            for key in ("options", "manual_box", "box_choice"):
+                if key in base:
+                    repacked[key] = base[key]
+            result = repacked
             if result["status"] != "complete":
                 raise HTTPException(422, "The additional products do not fit in the original order’s boxes.")
             result["suggestions"].insert(0, {
@@ -561,7 +677,7 @@ def _ensure_demo_plans() -> None:
 async def lifespan(_: FastAPI):
     # Local uvicorn runs; Compose already injects these. .env.local wins over .env.
     for env_file in (PROJECT_ENV_LOCAL, PROJECT_ENV):
-        load_env(env_file, prefix=("SLACK_", "CLERK_", "VITE_CLERK_", "AUTH_"))
+        load_env(env_file, prefix=("SLACK_", "SMTP_", "EMAIL_", "CLERK_", "VITE_CLERK_", "AUTH_"))
     if problems := configuration_problems():
         logger.warning("Sign-in is disabled (every API call answers 503): %s. Set them in %s or the environment.",
                        "; ".join(problems), PROJECT_ENV)
@@ -602,6 +718,7 @@ app.add_middleware(
 app.include_router(requirements_router)
 app.include_router(shipments_router)
 app.include_router(checklist_router)
+app.include_router(packing_list_router)
 app.include_router(auth_router)
 
 
@@ -671,6 +788,9 @@ def delete_all_orders() -> dict[str, int]:
     with connect() as db:
         # Foreign key cascades remove items, packing plans and saved PDFs atomically.
         count = db.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+        # Packages still to pack or to pick up leave the shipment checklist with their orders;
+        # picked-up shipments stay as shipping history (their order link becomes empty).
+        db.execute("DELETE FROM shipments WHERE order_id IS NOT NULL AND pack_status <> 'picked_up'")
         db.execute("DELETE FROM orders")
         db.execute("INSERT INTO app_settings (key, value) VALUES ('demo_orders_seeded', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value")
     return {"deleted_orders": count}
@@ -682,11 +802,15 @@ def delete_order(order_id: int) -> dict[str, Any]:
         row = db.execute("SELECT order_number FROM orders WHERE id = ?", (order_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "Order not found.")
+        # Its package leaves the shipment checklist unless it was already picked up (shipping history).
+        removed = db.execute(
+            "DELETE FROM shipments WHERE order_id = ? AND pack_status <> 'picked_up' RETURNING id", (order_id,)
+        ).fetchall()
         # Foreign key cascades remove its items, packing plans and saved PDFs.
         db.execute("DELETE FROM orders WHERE id = ?", (order_id,))
         # Deleting the last order by hand must not bring the demo orders back on restart.
         db.execute("INSERT INTO app_settings (key, value) VALUES ('demo_orders_seeded', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value")
-    return {"deleted_order_id": order_id, "order_number": row["order_number"]}
+    return {"deleted_order_id": order_id, "order_number": row["order_number"], "removed_shipments": len(removed)}
 
 
 @app.get("/api/orders/{order_id}")
@@ -716,7 +840,7 @@ def get_order(order_id: int) -> dict[str, Any]:
 
 
 @app.post("/api/orders/upload", status_code=201)
-async def upload_order(file: UploadFile = File(...)) -> dict[str, Any]:
+async def upload_order(file: UploadFile = File(...), user: User | None = Depends(current_user)) -> dict[str, Any]:
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(400, "Upload a valid PDF file.")
     content = await file.read()
@@ -797,11 +921,12 @@ async def upload_order(file: UploadFile = File(...)) -> dict[str, Any]:
         for item in extracted["items"]:
             payload = OrderItemPayload(**item)
             _insert_order_item(db, order_id, payload, payload.line_number or 1)
+        _stamp_creator(db, order_id, user)
     return get_order(order_id)
 
 
 @app.post("/api/orders/email", status_code=201)
-def create_email_order(payload: EmailOrderPayload) -> dict[str, Any]:
+def create_email_order(payload: EmailOrderPayload, user: User | None = Depends(current_user)) -> dict[str, Any]:
     extracted = extract_email(payload.text)
     if payload.order_number is not None and not payload.order_number.strip():
         raise HTTPException(422, "The order number cannot be empty.")
@@ -816,16 +941,31 @@ def create_email_order(payload: EmailOrderPayload) -> dict[str, Any]:
     )
     with connect() as db:
         order_id = _create_order(db, review, source_type="email", source_filename=payload.subject or None, confidence=extracted["confidence"])
+        _stamp_creator(db, order_id, user)
     order = get_order(order_id)
     order["extraction_warnings"] = extracted["warnings"]
     return order
 
 
 @app.post("/api/orders/manual", status_code=201)
-def create_manual_order(payload: OrderReviewPayload) -> dict[str, Any]:
+def create_manual_order(payload: OrderReviewPayload, user: User | None = Depends(current_user)) -> dict[str, Any]:
     with connect() as db:
         order_id = _create_order(db, payload)
+        _stamp_creator(db, order_id, user)
     return get_order(order_id)
+
+
+def _stamp_creator(db: Database, order_id: int, user: Any) -> None:
+    """Record who created the order: the signed-in user's name (or email) and account.
+
+    Called directly (tests, scripts) there is no session user, and the order keeps an empty creator.
+    """
+    if not isinstance(user, User):
+        return
+    label = (user.full_name or "").strip() or user.email
+    # The name is always kept; the account link only when the account row exists.
+    account = user.id if db.execute("SELECT 1 FROM users WHERE id = ?", (user.id,)).fetchone() else None
+    db.execute("UPDATE orders SET created_by = ?, created_by_user_id = ? WHERE id = ?", (label, account, order_id))
 
 
 def _create_order(db: Database, payload: OrderReviewPayload, *, source_type: str = "manual",
@@ -927,14 +1067,25 @@ def review_order(order_id: int, payload: OrderReviewPayload) -> dict[str, Any]:
 
 @app.post("/api/orders/{order_id}/analyze")
 def analyze_order(order_id: int, objective: str | None = None,
-                  allowance_cm: float | None = None) -> dict[str, Any]:
+                  allowance_cm: float | None = None, box_type_id: int | None = None,
+                  box_types: str | None = None) -> dict[str, Any]:
     """Calculate the packing plan. ``objective``: fewest_boxes, lowest_dhl_cost or
-    smallest_volume; ``allowance_cm``: wall clearance per side (0-5 cm). Omitted, the order
-    keeps the values of its latest plan."""
+    smallest_volume (back to the recommended boxes); ``box_type_id``: pack in that box type
+    only; ``allowance_cm``: wall clearance per side (0-5 cm). Omitted, the order keeps the
+    values of its latest plan."""
     with connect() as db:
         if not db.execute("SELECT 1 FROM orders WHERE id = ?", (order_id,)).fetchone():
             raise HTTPException(404, "Order not found.")
-        return _run_plan(db, order_id, objective, allowance_cm=allowance_cm)
+        chosen = None
+        if box_types is not None:
+            # "3,7": one box type per carton, in the plan's order (a carton's type changed by the user).
+            try:
+                chosen = [int(part) for part in box_types.split(",") if part.strip()]
+            except ValueError as exc:
+                raise HTTPException(422, "box_types must be a comma-separated list of box type ids.") from exc
+            if not chosen:
+                raise HTTPException(422, "Choose at least one box.")
+        return _run_plan(db, order_id, objective, allowance_cm=allowance_cm, box_type_id=box_type_id, box_types=chosen)
 
 
 @app.get("/api/orders/{order_id}/source.pdf")
@@ -1173,6 +1324,12 @@ def _shipment_for(order_id: int) -> dict[str, Any]:
     order = get_order(order_id)
     if not order.get("plan") or order["plan"]["result"]["status"] != "complete":
         raise HTTPException(422, "Calculate a complete packing plan before generating shipping documents.")
+    return build_shipment(order, **shipping_parties(order))
+
+
+def shipping_parties(order: dict[str, Any]) -> dict[str, Any]:
+    """Exporter profile, consignee (order + client record), destination country and dispatch method."""
+    order_id = order["id"]
     with connect() as db:
         exporter = _load_exporter(db)
         client = db.execute("SELECT * FROM clients WHERE lower(trim(customer)) = lower(trim(?))",
@@ -1196,8 +1353,7 @@ def _shipment_for(order_id: int) -> dict[str, Any]:
     if quote:
         service = dhl_pricing.SERVICES.get(quote["inputs"].get("service", "express_worldwide"), "Express")
         dispatch = f"Courier - DHL {service}"
-    return build_shipment(order, exporter=exporter, consignee=consignee,
-                          destination=country, dispatch=dispatch)
+    return {"exporter": exporter, "consignee": consignee, "destination": country, "dispatch": dispatch}
 
 
 def _safe_number(order_number: str, fallback: int) -> str:
@@ -1205,10 +1361,18 @@ def _safe_number(order_number: str, fallback: int) -> str:
 
 
 @app.get("/api/orders/{order_id}/packing-list.pdf")
-def export_packing_list(order_id: int) -> Response:
-    shipment = _shipment_for(order_id)
+def export_packing_list(order_id: int, user: User | None = Depends(current_user)) -> Response:
+    """The saved (edited) packing list when there is one, final or marked DRAFT; otherwise the
+    document generated straight from the complete packing plan."""
+    from .packing_list_routes import saved_list_shipment  # local import: that module imports this one
+
+    shipment = saved_list_shipment(order_id, user)
+    if shipment is None:
+        shipment = _shipment_for(order_id)
+        shipment["exporter"]["signatory_email"] = user.email if isinstance(user, User) else ""
     content = render_packing_list_pdf(shipment)
-    filename = f"packing-list-{_safe_number(shipment['order_number'], order_id)}.pdf"
+    suffix = "-DRAFT" if shipment.get("draft") else ""
+    filename = f"packing-list-{_safe_number(shipment['order_number'], order_id)}{suffix}.pdf"
     return Response(content=content, media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
@@ -1396,8 +1560,8 @@ def export_order(order_id: int) -> StreamingResponse:
     summary.append(["Order", order["order_number"]])
     summary.append(["Customer", order["client"]])
     summary.append(["Supplier", order["vendor"]])
-    summary.append(["Date", order["order_date"]])
-    summary.append(["Requested date", order["requested_date"]])
+    summary.append(["Date", format_date(order["order_date"])])
+    summary.append(["Requested date", format_date(order["requested_date"])])
     summary.append(["Currency", order["currency"]])
     summary.append(["Terms", order["terms"]])
     summary.append(["Delivery address", order["delivery_address"]])
@@ -1517,7 +1681,8 @@ def get_dhl_config() -> dict[str, Any]:
         "meta": tariff["meta"],
         "services": [{"id": key, "label": label, "premium_eur": tariff["export"]["premium"][key]}
                      for key, label in dhl_pricing.SERVICES.items()],
-        "destinations": [{**entry, "demand_region": regions.get(entry["code"], "rest_of_world")}
+        "destinations": [{**entry, "demand_region": regions.get(entry["code"], "rest_of_world"),
+                          "eu_vat": dhl_pricing.is_eu_vat(entry["code"])}
                          for entry in tariff["zones"]],
         "surcharges": {
             "fuel": surcharges["fuel"],
@@ -1569,7 +1734,40 @@ def create_order_shipping_quote(order_id: int, payload: ShippingQuotePayload) ->
 @app.get("/api/catalog/products")
 def list_products() -> list[dict[str, Any]]:
     with connect() as db:
-        return rows_to_dicts(db.execute("SELECT * FROM products ORDER BY name").fetchall())
+        # image_updated_at: version stamp of the stored photo (NULL = no photo).
+        return rows_to_dicts(db.execute(
+            """SELECT p.*, pi.updated_at AS image_updated_at FROM products p
+               LEFT JOIN product_images pi ON pi.product_id = p.id ORDER BY p.name""").fetchall())
+
+
+@app.get("/api/catalog/products/{product_id}/image")
+def get_product_image(product_id: int) -> Response:
+    with connect() as db:
+        row = db.execute("SELECT mime_type, content FROM product_images WHERE product_id = ?", (product_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "This product has no image.")
+    return Response(bytes(row["content"]), media_type=row["mime_type"], headers={
+        "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=86400"})
+
+
+@app.put("/api/catalog/products/{product_id}/image", dependencies=[Depends(require_admin)])
+async def upload_product_image(product_id: int, file: UploadFile = File(...)) -> dict[str, Any]:
+    raw = await file.read(MAX_IMAGE_UPLOAD_BYTES + 1)
+    with connect() as db:
+        if db.execute("SELECT 1 FROM products WHERE id = ?", (product_id,)).fetchone() is None:
+            raise HTTPException(404, "Product not found.")
+        try:
+            stamp = store_product_image(db, product_id, raw)
+        except ProductImageError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    return {"product_id": product_id, "image_updated_at": stamp}
+
+
+@app.delete("/api/catalog/products/{product_id}/image", dependencies=[Depends(require_admin)])
+def delete_product_image(product_id: int) -> dict[str, Any]:
+    with connect() as db:
+        db.execute("DELETE FROM product_images WHERE product_id = ?", (product_id,))
+    return {"product_id": product_id, "image_updated_at": None}
 
 
 @app.get("/api/catalog/boxes")
@@ -1595,7 +1793,7 @@ def create_product(payload: ProductPayload) -> dict[str, Any]:
                 RETURNING id
                 """,
                 (
-                    _internal_product_code(payload.name), payload.name, payload.length_cm,
+                    (payload.sku or "").strip() or _internal_product_code(payload.name), payload.name, payload.length_cm,
                     payload.width_cm, payload.height_cm, payload.weight_kg,
                     int(payload.rotation_allowed), int(payload.fragile),
                     payload.capacity_family if payload.capacity_family is not None else capacity_family_for(
@@ -1605,8 +1803,10 @@ def create_product(payload: ProductPayload) -> dict[str, Any]:
                 ),
             )
         except IntegrityError as exc:
-            raise HTTPException(409, "A product with this name already exists.") from exc
+            raise HTTPException(409, "A product with this name or SKU already exists.") from exc
         apply_tsca_catalog(db)  # A known price-list product gets its EAN; typed values are kept.
+        apply_price_list_skus(db)  # ...and its price-list SKU, unless one was typed.
+        _save_product_prices(db, product_id, payload)
         return dict(db.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone())
 
 
@@ -1647,7 +1847,13 @@ def update_product(product_id: int, payload: ProductPayload) -> dict[str, Any]:
         for other in db.execute("SELECT id, name FROM products WHERE id != ?", (product_id,)):
             if _normalize_product_name(other["name"]) == normalized:
                 raise HTTPException(409, "A product with this name already exists.")
-        # The SKU stays the same so order lines and saved plans keep pointing at this product.
+        # Order lines point at the product id, so the SKU can change. Omitted: kept; blank: back to an
+        # internal code (the catalog shows "no SKU"); taken by another product: rejected.
+        if "sku" in payload.model_fields_set and payload.sku is not None:
+            sku = payload.sku.strip() or _internal_product_code(name)
+            if db.execute("SELECT 1 FROM products WHERE sku = ? AND id != ?", (sku, product_id)).fetchone():
+                raise HTTPException(409, f"The SKU {sku} is already used by another product.")
+            db.execute("UPDATE products SET sku = ? WHERE id = ?", (sku, product_id))
         db.execute(
             """
             UPDATE products SET name = ?, length_cm = ?, width_cm = ?, height_cm = ?,
@@ -1666,6 +1872,7 @@ def update_product(product_id: int, payload: ProductPayload) -> dict[str, Any]:
                 product_id,
             ),
         )
+        _save_product_prices(db, product_id, payload)
         return dict(db.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone())
 
 

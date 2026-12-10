@@ -30,11 +30,30 @@ class WallClearanceTests(unittest.TestCase):
 
     def test_default_then_change_then_kept_on_recalculation(self):
         analyze_order(self.order["id"])
-        self.assertEqual(self.allowance(), 0.5)
+        self.assertEqual(self.allowance(), 0)
         analyze_order(self.order["id"], allowance_cm=0.2)
         self.assertEqual(self.allowance(), 0.2)
         analyze_order(self.order["id"], objective="smallest_volume")
         self.assertEqual(self.allowance(), 0.2)
+
+    def test_manual_box_packs_only_that_box_until_a_goal_is_picked(self):
+        with database.connect() as db:
+            box = db.execute("SELECT id, name FROM box_types WHERE active = 1 "
+                             "ORDER BY length_cm * width_cm * height_cm DESC LIMIT 1").fetchone()
+        result = analyze_order(self.order["id"], box_type_id=box["id"])
+        self.assertEqual(result["manual_box"]["id"], box["id"])
+        self.assertTrue(all(b["box_type_id"] == box["id"] for b in result["boxes"]))
+        self.assertFalse(any(option["selected"] for option in result["options"]))
+        kept = analyze_order(self.order["id"], allowance_cm=0.3)
+        self.assertEqual(kept["manual_box"]["id"], box["id"])
+        back = analyze_order(self.order["id"], objective="fewest_boxes")
+        self.assertNotIn("manual_box", back)
+        self.assertTrue(any(option["selected"] for option in back["options"]))
+
+    def test_unknown_box_is_rejected(self):
+        with self.assertRaises(HTTPException) as raised:
+            analyze_order(self.order["id"], box_type_id=999999)
+        self.assertEqual(raised.exception.status_code, 422)
 
     def test_out_of_range_clearance_is_rejected(self):
         with self.assertRaises(HTTPException) as raised:

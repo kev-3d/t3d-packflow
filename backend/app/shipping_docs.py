@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -50,6 +50,17 @@ def format_date(value: str | None) -> str:
         return date.fromisoformat(value[:10]).strftime("%d/%m/%Y")
     except ValueError:
         return value
+
+
+def format_datetime(value: str | None) -> str:
+    """ISO timestamp -> DD/MM/YYYY HH:MM (in the server's time zone); anything else unchanged."""
+    if not value:
+        return ""
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return format_date(value)
+    return (moment.astimezone() if moment.tzinfo else moment).strftime("%d/%m/%Y %H:%M")
 
 
 INTERNAL_CODE = re.compile(r"^PRODUCT-[0-9A-F]{10}$")
@@ -102,8 +113,8 @@ def build_shipment(order: dict[str, Any], *, exporter: dict[str, str] | None = N
             "box_name": box.get("box_name") or box["box_code"],
             "dimensions_cm": [length, width, height],
             "volume_m3": _round(length * width * height / 1_000_000, 4),
-            "net_weight_kg": _round(box.get("product_weight_kg") or sum(l["net_weight_kg"] for l in lines), 2),
-            "gross_weight_kg": _round(box["gross_weight_kg"], 2),
+            "net_weight_kg": _round(box.get("product_weight_kg") or sum(l["net_weight_kg"] for l in lines), 3),
+            "gross_weight_kg": _round(box["gross_weight_kg"], 3),
             "utilization": box.get("utilization"),
             "lines": lines,
             # Unit positions for the 3D packing guide (absent in old or synthetic plans).
@@ -129,15 +140,20 @@ def build_shipment(order: dict[str, Any], *, exporter: dict[str, str] | None = N
         "totals": {
             "boxes": len(boxes),
             "units": sum(l["quantity"] for b in boxes for l in b["lines"]),
-            "net_weight_kg": _round(sum(b["net_weight_kg"] for b in boxes), 2),
-            "gross_weight_kg": _round(sum(b["gross_weight_kg"] for b in boxes), 2),
+            "net_weight_kg": _round(sum(b["net_weight_kg"] for b in boxes), 3),
+            "gross_weight_kg": _round(sum(b["gross_weight_kg"] for b in boxes), 3),
             "volume_m3": _round(sum(b["volume_m3"] for b in boxes), 4),
         },
     }
 
 
-def _numbered_canvas(label: str):
-    """Canvas that prints 'Page x of y' once the total page count is known."""
+def _kg(value: float | None, digits: int = 3) -> str:
+    return "—" if value is None else f"{value:.{digits}f}"
+
+
+def _numbered_canvas(label: str, watermark: str = ""):
+    """Canvas that prints 'Page x of y' once the total page count is known (and an optional
+    diagonal watermark, e.g. DRAFT, on every page)."""
 
     class NumberedCanvas(pdf_canvas.Canvas):
         def __init__(self, *args, **kwargs):
@@ -152,6 +168,14 @@ def _numbered_canvas(label: str):
             total = len(self._pages)
             for state in self._pages:
                 self.__dict__.update(state)
+                if watermark:
+                    self.saveState()
+                    self.setFont("Helvetica-Bold", 96)
+                    self.setFillColor(colors.HexColor("#B4371F"), alpha=0.12)
+                    self.translate(A4[0] / 2, A4[1] / 2)
+                    self.rotate(40)
+                    self.drawCentredString(0, -30, watermark)
+                    self.restoreState()
                 self.saveState()
                 self.setFont("Helvetica", 8)
                 self.setFillColor(MUTED)
@@ -240,7 +264,7 @@ def _guide_pages(shipment: dict[str, Any], box: dict[str, Any], palette: dict[st
     dims = " × ".join(f"{v:g}" for v in box["dimensions_cm"])
     info_rows = [[para("Type"), para(box["box_code"], ParagraphStyle("B1", parent=bold, alignment=2))],
                  [para("Inside size"), para(f"{dims} cm", ParagraphStyle("B2", parent=bold, alignment=2))],
-                 [para("Gross weight"), para(f"{box['gross_weight_kg']:.2f} kg", ParagraphStyle("B3", parent=bold, alignment=2))]]
+                 [para("Gross weight"), para(f"{box['gross_weight_kg']:.3f} kg", ParagraphStyle("B3", parent=bold, alignment=2))]]
     if box.get("utilization") is not None:
         info_rows.append([para("Volume used"), para(f"{box['utilization']}%", ParagraphStyle("B4", parent=bold, alignment=2))])
     info = panel("BOX", info_rows, [side_w * .45, side_w * .55])
@@ -319,10 +343,16 @@ def _guide_pages(shipment: dict[str, Any], box: dict[str, Any], palette: dict[st
 
 
 def render_packing_list_pdf(shipment: dict[str, Any]) -> bytes:
+    """Packing list document. ``shipment`` comes from ``build_shipment`` (the plan as calculated)
+    or ``packing_list.to_shipment`` (the edited list), which adds the invoice number and date,
+    measured weights, per-box review warnings and, for a draft, the outstanding checks."""
     stream = BytesIO()
+    is_draft = bool(shipment.get("draft"))
+    invoice_number = shipment.get("invoice_number") or shipment["order_number"]
+    invoice_date = shipment.get("invoice_date") if "invoice_number" in shipment else shipment["order_date"]
     document = SimpleDocTemplate(stream, pagesize=A4, leftMargin=1.4 * cm, rightMargin=1.4 * cm,
                                  topMargin=1.3 * cm, bottomMargin=1.6 * cm,
-                                 title=f"Packing List - {shipment['order_number']}",
+                                 title=f"Packing List - {invoice_number}{' - DRAFT' if is_draft else ''}",
                                  author=shipment["exporter"]["company"])
     base = ParagraphStyle("Base", fontName="Helvetica", fontSize=8.5, leading=11)
     styles = {
@@ -379,8 +409,8 @@ def render_packing_list_pdf(shipment: dict[str, Any]) -> bytes:
     header = Table([
         [[p("EXPORTER", "label"), exporter_name, p("\n".join(l for l in exporter_lines if l))],
          field("Export Invoice / PO No. & Date",
-               f"{shipment['order_number']}    {shipment['order_date']}".strip(), "strong"), ""],
-        ["", field("Reference", shipment["order_number"]), ""],
+               f"{invoice_number}    {invoice_date or ''}".strip(), "strong"), ""],
+        ["", field("Reference", shipment.get("reference") or shipment["order_number"]), ""],
         [[p("CONSIGNEE", "label"), p(consignee.get("name") or "—", "strong"),
           p("\n".join(l for l in consignee_lines if l))],
          field("Country of Origin", exporter.get("country_of_origin"), "strong"),
@@ -409,16 +439,22 @@ def render_packing_list_pdf(shipment: dict[str, Any]) -> bytes:
     for index, box in enumerate(shipment["boxes"]):
         start = len(rows)
         dims = " x ".join(f"{v:g}" for v in box["dimensions_cm"])
-        for line_index, line in enumerate(box["lines"]):
+        gross = _kg(box["gross_weight_kg"])
+        if "measured" in box:
+            gross += "\nmeasured" if box["measured"] else "\nestimated"
+        package = f"{dims} cm"  # the carton's size only: its catalog name or code means nothing to the client
+        box_name = box.get("label") or f"{box['sequence']} / {totals['boxes']}"
+        for line_index, line in enumerate(box["lines"] or [{"code": "", "description": "Empty box", "quantity": 0,
+                                                             "net_weight_kg": None}]):
             first = line_index == 0
             rows.append([
-                p(f"{box['sequence']} / {totals['boxes']}" if first else "", "num"),
+                p(box_name if first else "", "num"),
                 p(line["code"], "cell"),
                 p(line["description"], "cell"),
                 p(line["quantity"], "num"),
-                p(f"{box['box_code']}\n{dims} cm" if first else "", "num"),
-                p(f"{line['net_weight_kg']:.2f}", "num"),
-                p(f"{box['gross_weight_kg']:.2f}" if first else "", "num"),
+                p(package if first else "", "num"),
+                p(_kg(line["net_weight_kg"]), "num"),
+                p(gross if first else "", "num"),
             ])
         if index % 2:
             style_cmds.append(("BACKGROUND", (0, start), (-1, len(rows) - 1), BOX_SHADE))
@@ -426,7 +462,7 @@ def render_packing_list_pdf(shipment: dict[str, Any]) -> bytes:
     total_row = len(rows)
     rows.append([p("Consignment Total", "total_label"), "", "", p(totals["units"], "total"),
                  p(f"{totals['boxes']} box{'es' if totals['boxes'] != 1 else ''}", "total"),
-                 p(f"{totals['net_weight_kg']:.2f}", "total"), p(f"{totals['gross_weight_kg']:.2f}", "total")])
+                 p(_kg(totals["net_weight_kg"]), "total"), p(_kg(totals["gross_weight_kg"]), "total")])
     goods = Table(rows, colWidths=[width * share for _, share in columns], repeatRows=1)
     goods.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), NAVY),
@@ -443,17 +479,19 @@ def render_packing_list_pdf(shipment: dict[str, Any]) -> bytes:
     ]))
 
     signatory = exporter.get("signatory_name") or ""
-    title_line = " / ".join(v for v in [exporter.get("signatory_title") or "", ""] if v) or "Title / Date"
+    title_line = exporter.get("signatory_title") or "Title"
     summary = (f"Total no. of boxes: {totals['boxes']}\n"
                f"Total units: {totals['units']}\n"
-               f"Total net weight: {totals['net_weight_kg']:.2f} kg\n"
-               f"Total gross weight: {totals['gross_weight_kg']:.2f} kg")
+               f"Total net weight: {_kg(totals['net_weight_kg'])} kg\n"
+               f"Total gross weight: {_kg(totals['gross_weight_kg'])} kg")
+    if shipment.get("additional_info"):
+        summary += f"\n\n{shipment['additional_info']}"
     footer = Table([[
         [p("Additional Info", "label"), p(summary)],
         [p("Signatory Company", "label"), p(exporter["company"], "strong"), Spacer(1, 6),
          p("Name of Authorized Signatory", "label"),
          Table([[p(signatory or "Name"), p(title_line)]], colWidths=[half * .55, half * .35]),
-         Spacer(1, 18), p("Signature", "label")],
+         Spacer(1, 10), p("Email", "label"), p(exporter.get("signatory_email") or "—")],
     ]], colWidths=[half, half])
     footer.setStyle(TableStyle([
         ("BOX", (0, 0), (-1, -1), 0.8, GRID), ("LINEAFTER", (0, 0), (0, 0), 0.8, GRID),
@@ -462,12 +500,22 @@ def render_packing_list_pdf(shipment: dict[str, Any]) -> bytes:
         ("LEFTPADDING", (0, 0), (-1, -1), 7),
     ]))
 
-    story = [p("PACKING LIST", "title"), Spacer(1, 10), header, Spacer(1, 12), goods,
-             Spacer(1, 12), footer]
+    story = [p("PACKING LIST · DRAFT" if is_draft else "PACKING LIST", "title"), Spacer(1, 10), header,
+             Spacer(1, 12), goods, Spacer(1, 12), footer]
+    # Draft of an edited list only: what the packer should double-check and what blocks the final
+    # document. Once the list is reviewed and final, these internal notes are not printed.
+    review = [f"{box.get('label') or box['sequence']}: {warning}" for box in shipment["boxes"]
+              for warning in box.get("warnings", [])] if is_draft else []
+    for title, notes in (("FIT / WEIGHT REVIEW", review),
+                         ("OUTSTANDING CHECKS", shipment.get("outstanding", []) if is_draft else [])):
+        if notes:
+            story += [Spacer(1, 10), p(title, "label")] + [p(f"• {note}", "cell") for note in notes]
     # One packing guide page per box (more if a box has over GUIDE_LAYERS_PER_PAGE layers).
-    palette = product_palette(shipment)
-    for box in shipment["boxes"]:
-        story += _guide_pages(shipment, box, palette, width, p)
+    if shipment.get("guide", True):
+        palette = product_palette(shipment)
+        for box in shipment["boxes"]:
+            story += _guide_pages(shipment, box, palette, width, p)
     document.build(story, canvasmaker=_numbered_canvas(
-        f"{exporter['company']} | Packing list {shipment['order_number']}"))
+        f"{exporter['company']} | Packing list {invoice_number}{' | DRAFT' if is_draft else ''}",
+        "DRAFT" if is_draft else ""))
     return stream.getvalue()

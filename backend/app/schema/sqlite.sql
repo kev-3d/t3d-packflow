@@ -51,7 +51,10 @@ CREATE TABLE IF NOT EXISTS orders (
     status TEXT NOT NULL DEFAULT 'needs_review',
     confidence REAL NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    -- Who created the order: a snapshot of the signed-in user's name (or email), and the account.
+    created_by TEXT NOT NULL DEFAULT '',
+    created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS order_items (
@@ -146,6 +149,17 @@ CREATE TABLE IF NOT EXISTS tsca_declarations (
     updated_at TEXT NOT NULL
 );
 
+-- Editable packing list: one draft per order (mirrors schema/postgres/009_packing_lists.sql).
+CREATE TABLE IF NOT EXISTS packing_lists (
+    order_id INTEGER PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE,
+    draft_json TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    finalized_at TEXT,
+    updated_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 -- Application users. Identities live in Clerk; this table only holds who may use the app
 -- and with which role. clerk_user_id is linked on the first sign-in (matched by verified email).
 CREATE TABLE IF NOT EXISTS users (
@@ -195,3 +209,11 @@ CREATE TABLE IF NOT EXISTS shipments (
 );
 CREATE INDEX IF NOT EXISTS shipments_ship_date_idx ON shipments (ship_date);
 CREATE INDEX IF NOT EXISTS shipments_order_id_idx ON shipments (order_id);
+
+-- Product photo stored in the database (WebP, at most 600 px), shown in the catalog.
+CREATE TABLE IF NOT EXISTS product_images (
+    product_id INTEGER PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+    mime_type TEXT NOT NULL,
+    content BLOB NOT NULL,
+    updated_at TEXT NOT NULL
+);

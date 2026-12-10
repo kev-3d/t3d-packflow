@@ -252,9 +252,10 @@ class BackendFeatureTests(unittest.TestCase):
         analyze_order(order["id"])
         save_analysis_report(order["id"])
         result = delete_order(order["id"])
-        self.assertEqual(result, {"deleted_order_id": order["id"], "order_number": order["order_number"]})
+        # Save & Finish put the order on the shipment checklist; deleting the order takes it off.
+        self.assertEqual(result, {"deleted_order_id": order["id"], "order_number": order["order_number"], "removed_shipments": 1})
         with database.connect() as db:
-            for table in ["order_items", "packing_plans", "analysis_reports"]:
+            for table in ["order_items", "packing_plans", "analysis_reports", "shipments"]:
                 self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table} WHERE order_id = ?", (order["id"],)).fetchone()[0], 0)
         self.assertEqual(get_order(other["id"])["id"], other["id"])
         with self.assertRaises(HTTPException) as missing:

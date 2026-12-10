@@ -18,8 +18,8 @@ export function DeleteOrdersDialog({ count, order, busy, error, onClose, onConfi
   const dialogRef = useDialogFocus(onClose, busy)
   const title = order ? `Delete order ${order.order_number}?` : 'Delete all orders?'
   const description = order
-    ? `This will permanently delete order ${order.order_number}${order.client ? ` for ${order.client}` : ''}, its packing plan and saved PDF reports. Other orders and your product and box catalogs will be kept. This cannot be undone.`
-    : `This will permanently delete all ${count} orders, their packing plans and saved PDF reports. Your product and box catalogs will be kept. This cannot be undone.`
+    ? `This will permanently delete order ${order.order_number}${order.client ? ` for ${order.client}` : ''}, its packing plan, saved PDF reports and its package in the shipment checklist. Other orders and your product and box catalogs will be kept. This cannot be undone.`
+    : `This will permanently delete all ${count} orders, their packing plans, saved PDF reports and their packages in the shipment checklist. Your product and box catalogs will be kept. This cannot be undone.`
   return createPortal(
     <div className="modal-layer" role="dialog" aria-modal="true" aria-labelledby="delete-orders-title" aria-describedby="delete-orders-description">
       <button className="modal-backdrop" tabIndex={-1} aria-hidden="true" disabled={busy} onClick={onClose} aria-label="Cancel deletion" />

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import re
 import urllib.error
@@ -35,6 +36,9 @@ import jwt
 from fastapi import Depends, HTTPException, Request
 
 from .database import IntegrityError, connect, now_iso
+
+# Why a request was rejected (never the token itself), so 401s can be diagnosed from the logs.
+logger = logging.getLogger("uvicorn.error")
 
 PUBLIC_PATHS = frozenset({"/api/health", "/api/auth/config"})
 CLERK_API_URL = "https://api.clerk.com/v1"
@@ -157,6 +161,7 @@ def verify_token(token: str) -> dict[str, Any]:
     except jwt.PyJWKClientConnectionError as error:
         raise HTTPException(503, "The sign-in service is unreachable. Try again in a moment.") from error
     except (jwt.PyJWTError, ValueError) as error:
+        logger.warning("Auth rejected: signing key not found (%s)", error)
         raise _unauthorized() from error
     try:
         claims = jwt.decode(
@@ -164,9 +169,11 @@ def verify_token(token: str) -> dict[str, Any]:
             options={"require": ["exp", "iat", "iss", "sub"]},
         )
     except jwt.PyJWTError as error:
+        logger.warning("Auth rejected: invalid token (%s: %s)", type(error).__name__, error)
         raise _unauthorized() from error
     parties = authorized_parties()
     if parties and str(claims.get("azp", "")).rstrip("/") not in parties:
+        logger.warning("Auth rejected: azp %r is not in CLERK_AUTHORIZED_PARTIES %s", claims.get("azp"), parties)
         raise _unauthorized()
     return claims
 
@@ -316,6 +323,7 @@ def current_user(request: Request) -> User | None:
         raise HTTPException(503, f"Sign-in is not configured on this server: {'; '.join(configuration_problems())}.")
     scheme, _, token = request.headers.get("Authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not token.strip():
+        logger.warning("Auth rejected: no bearer token on %s %s", request.method, request.url.path)
         raise _unauthorized()
     user = resolve_user(verify_token(token.strip()))
     request.state.user = user

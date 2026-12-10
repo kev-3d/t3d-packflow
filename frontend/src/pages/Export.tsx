@@ -9,6 +9,8 @@ import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 import { DOC_COLUMNS, EMAIL_COLUMNS, FORWARDERS, sheetDate, trackingUrl } from '../shipments'
 import type { DhlDestination, Shipment, ShipmentFilters, ShipmentUpdate } from '../types'
+import { DateInput } from '../components/ui/date-input'
+import { formatDateTime } from '../dates'
 
 interface Props {
   notify: (message: string, error?: boolean) => void
@@ -98,8 +100,8 @@ export function Export({ notify, onOpenOrder }: Props) {
         <div className="table-tools export-tools">
           <label><Search size={17} /><Input aria-label="Search shipments" type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="Search client, PO, invoice or tracking…" /></label>
           <div className="export-filters">
-            <label>From<Input type="date" value={filters.from ?? ''} onChange={event => setFilter('from', event.target.value)} /></label>
-            <label>To<Input type="date" value={filters.to ?? ''} onChange={event => setFilter('to', event.target.value)} /></label>
+            <label>From<DateInput value={filters.from ?? ''} onChange={value => setFilter('from', value)} /></label>
+            <label>To<DateInput value={filters.to ?? ''} onChange={value => setFilter('to', value)} /></label>
             <label>Forwarder<select value={filters.forwarder ?? ''} onChange={event => setFilter('forwarder', event.target.value)}><option value="">All</option>{FORWARDERS.map(name => <option key={name}>{name}</option>)}</select></label>
             <label>Country<select value={filters.destination ?? ''} onChange={event => setFilter('destination', event.target.value)}><option value="">All</option>{countries.map(country => <option key={country.code} value={country.code}>{country.name}</option>)}</select></label>
             <label className="export-pending"><input type="checkbox" checked={Boolean(filters.pending)} onChange={event => setFilter('pending', event.target.checked)} /> Pending only</label>
@@ -147,8 +149,10 @@ export function Export({ notify, onOpenOrder }: Props) {
                               : <input type="checkbox" checked={value} aria-label={`${label} for ${shipment.client}`} onChange={event => update(shipment, { [field]: event.target.checked })} />}</td>
                           })}
                           <td className="export-tracking">
-                            <InlineText value={shipment.tracking_number} label={`Tracking for ${shipment.client}`} onSave={value => update(shipment, { tracking_number: value })} />
-                            {url && <a href={url} target="_blank" rel="noreferrer" title="Track shipment" aria-label={`Track ${shipment.tracking_number}`}><ExternalLink size={13} /></a>}
+                            <div className={`export-tracking-field ${url ? 'export-tracking-field--link' : ''}`}>
+                              <InlineText value={shipment.tracking_number} label={`Tracking for ${shipment.client}`} onSave={value => update(shipment, { tracking_number: value })} />
+                              {url && <a href={url} target="_blank" rel="noreferrer" title="Track shipment" aria-label={`Track ${shipment.tracking_number}`}><ExternalLink size={14} /></a>}
+                            </div>
                           </td>
                           <td>
                             <select className="export-inline" aria-label={`Forwarder for ${shipment.client}`} value={shipment.forwarder} onChange={event => update(shipment, { forwarder: event.target.value })}>
@@ -159,7 +163,7 @@ export function Export({ notify, onOpenOrder }: Props) {
                           </td>
                           {EMAIL_COLUMNS.map(({ field, label }) => {
                             const sentAt = shipment[`${field}_at` as 'email_client_sent_at' | 'email_forwarder_sent_at']
-                            return <td key={field} className="export-check-col" title={sentAt ? `Marked ${new Date(sentAt).toLocaleString('en-GB')}` : undefined}>
+                            return <td key={field} className="export-check-col" title={sentAt ? `Marked ${formatDateTime(sentAt)}` : undefined}>
                               <input type="checkbox" checked={shipment[field]} aria-label={`${label} for ${shipment.client}`} onChange={event => update(shipment, { [field]: event.target.checked })} />
                             </td>
                           })}

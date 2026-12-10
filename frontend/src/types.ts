@@ -49,6 +49,10 @@ export interface UserUpdate {
 
 export interface OrderSummary {
   id: number
+  /** When the order was created (ISO date-time, UTC). */
+  created_at?: string
+  /** Who created it: the signed-in user's name (or email); empty for older or imported orders. */
+  created_by?: string
   order_number: string
   client: string
   vendor: string
@@ -65,6 +69,8 @@ export interface OrderSummary {
   box_count?: number
   average_utilization?: number
   total_weight_kg?: number
+  /** orders.notes: extracted from the PO (invoice number, charges, notes) and edited in the review form. */
+  notes?: string
 }
 
 export interface DashboardData {
@@ -150,6 +156,15 @@ export interface PackingResult {
   dhl_zone?: number
   dhl_zone_assumed?: boolean
   options?: PackingOption[]
+  /** Box type the user forced the plan to; absent when the plan follows a packing goal. */
+  manual_box?: { id: number; code: string; name: string }
+  /** Box types chosen carton by carton (the user changed a box); absent for recommended plans. */
+  box_choice?: {
+    requested: { id: number; code: string; name: string }[]
+    box_types: number[]
+    removed: { position: number; code: string }[]
+    added: { code: string; name: string }[]
+  }
   settings?: { allowance_cm: number; gap_cm: number; use_capacities: boolean; allow_on_side: boolean; max_parcel_kg: number | null }
   status: string
   box_count: number
@@ -221,7 +236,9 @@ export interface AnalysisReport {
 
 export interface Product {
   id: number
+  sku?: string
   name: string
+  capacity_family?: string
   length_cm: number
   width_cm: number
   height_cm: number
@@ -232,6 +249,13 @@ export interface Product {
   ean?: string
   tsca_name?: string
   tsca_description?: string
+  /** Version stamp of the photo stored in the database; null when the product has none. */
+  image_updated_at?: string | null
+  /** Catalog list prices for reference (null = not set); order lines use the PO price. */
+  price_usd?: number | null
+  price_eur?: number | null
+  reseller_price_usd?: number | null
+  reseller_price_eur?: number | null
 }
 
 export interface BoxType {
@@ -246,6 +270,7 @@ export interface BoxType {
   reference_50ml: number | null
   reference_250ml: number | null
   active: number
+  volumen: number
 }
 
 
@@ -313,7 +338,7 @@ export type DhlServiceId = 'express_worldwide' | 'premium_1200' | 'premium_0900'
 export type DhlRateSource = 'dhl' | 'manual' | 'saved'
 export type DemandRegion = 'china_hk' | 'asia' | 'oceania' | 'europe' | 'americas' | 'mena' | 'rest_of_world'
 
-export interface DhlDestination { code: string; name: string; zone: number; demand_region?: DemandRegion }
+export interface DhlDestination { code: string; name: string; zone: number; demand_region?: DemandRegion; eu_vat?: boolean }
 export interface DetectedDestination extends DhlDestination { source: string }
 
 export interface DhlFuelWeek { from: string; to: string; pct: number }
@@ -367,7 +392,7 @@ export interface ShippingQuoteResult {
   volumetric_kg: number
   chargeable_kg: number
   tariff_weight_kg: number
-  rates: { fuel_pct: number; fuel_source: DhlRateSource; fuel_note?: string; demand_per_kg: number; demand_source: DhlRateSource; demand_note?: string; gogreen_per_kg: number; vat_pct: number }
+  rates: { fuel_pct: number; fuel_source: DhlRateSource; fuel_note?: string; demand_per_kg: number; demand_source: DhlRateSource; demand_note?: string; gogreen_per_kg: number; vat_pct: number; vat_applies?: boolean }
   lines: { key: string; label: string; amount: number }[]
   subtotal: number
   vat: number

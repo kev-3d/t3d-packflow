@@ -64,6 +64,10 @@ class Lexicon:
         self.columns = {field: _compile(values) for field, values in data["columns"].items()}
         self.titles = {phrase for _, phrase in _compile(data["document_titles"])}
         self.company_suffixes = set(data["company_suffixes"])
+        self.non_product_lines = {
+            kind: [[normalize_token(word) for word in phrase.split()] for phrase in phrases]
+            for kind, phrases in data.get("non_product_lines", {}).items()
+        }
         self.client_exclude = [phrase for _, phrase in _compile(data["client_exclude"])]
         self.measure_units = {normalize_token(unit) for unit in data["measure_units"]}
         self.quantity_units = {normalize_token(unit) for unit in data["quantity_units"]}
@@ -141,8 +145,25 @@ class Lexicon:
     def is_title(self, text: str) -> bool:
         return _phrase(text) in self.titles
 
+    def non_product_kind(self, description: str) -> str | None:
+        """'shipping' or 'discount' when an invoice line is a charge or a discount, not a product."""
+        words = [token for token in (normalize_token(word) for word in description.split()) if token]
+        for kind, phrases in self.non_product_lines.items():
+            if any(words[:len(phrase)] == phrase for phrase in phrases):
+                return kind
+        return None
+
     def has_company_suffix(self, text: str) -> bool:
-        return any(word.rstrip(",;") in self.company_suffixes for word in text.split())
+        """A legal-form word ("GmbH", "AB", "Ltd") that closes the name or is followed only by more
+        legal-form words ("GmbH & Co. KG"). In "Fort McMurray AB T9K 1L2" the "AB" (Alberta) is followed by a
+        postal code, so it is an address, not a company."""
+        words = [word.rstrip(",;") for word in text.split()]
+        for index, word in enumerate(words):
+            if word in self.company_suffixes:
+                rest = words[index + 1:]
+                if all(other in self.company_suffixes or other in {"&", "Co", "Co.", "und", "and"} for other in rest):
+                    return True
+        return False
 
 
 @lru_cache(maxsize=1)

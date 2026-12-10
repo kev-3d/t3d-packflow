@@ -144,7 +144,7 @@ def _clean_date(value: str) -> str:
     try:
         return date.fromisoformat(value.strip()).isoformat()
     except ValueError as exc:
-        raise HTTPException(422, "Ship date must be a valid date (YYYY-MM-DD).") from exc
+        raise HTTPException(422, "Ship date must be a valid date.") from exc
 
 
 @router.get("/api/shipments")

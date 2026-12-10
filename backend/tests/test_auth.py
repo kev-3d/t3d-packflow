@@ -235,7 +235,7 @@ class RoleTests(AuthTestCase):
         expected = {
             ("DELETE", "/api/orders"), ("DELETE", "/api/orders/{order_id}"), ("PUT", "/api/settings/exporter"),
             ("POST", "/api/catalog/products"), ("POST", "/api/catalog/boxes"),
-            ("PUT", "/api/catalog/products/{product_id}"), ("PUT", "/api/catalog/boxes/{box_id}"),
+            ("PUT", "/api/catalog/products/{product_id}"), ("PUT", "/api/catalog/boxes/{box_id}"), ("PUT", "/api/catalog/products/{product_id}/image"), ("DELETE", "/api/catalog/products/{product_id}/image"),
             ("DELETE", "/api/catalog/products/{product_id}"), ("DELETE", "/api/catalog/boxes/{box_id}"),
             ("POST", "/api/catalog/{catalog_type}/import"), ("POST", "/api/clients/import"),
             ("PATCH", "/api/clients/{client_id}"), ("DELETE", "/api/clients"), ("DELETE", "/api/clients/{client_id}"),

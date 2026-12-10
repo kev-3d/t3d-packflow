@@ -10,6 +10,9 @@ import { ChartContainer, ChartTooltip, ChartTooltipContent } from '../components
 import { Gauge } from '../components/charts/gauge'
 import { PackingPreview } from '../components/PackingPreview'
 import { ChecklistOverviewCard } from '../components/checklist/ChecklistOverviewCard'
+import { useCurrentUser } from '../auth'
+import { greetingName } from '../greeting'
+import { useGreeting } from '../hooks/useGreeting'
 import type { DashboardData, OrderDetailData } from '../types'
 
 interface DashboardProps {
@@ -22,6 +25,9 @@ interface DashboardProps {
 
 export function Dashboard({ data, onOpenOrder, onUpload, onViewOrders, onOpenChecklist }: DashboardProps) {
   const latest = data.orders.find(order => (order.box_count ?? 0) > 0)
+  const user = useCurrentUser()
+  const greeting = useGreeting()
+  const name = greetingName(user.full_name, user.email)
   const [detail, setDetail] = useState<OrderDetailData | null>(null)
   const [previewError, setPreviewError] = useState(false)
   useEffect(() => {
@@ -39,7 +45,7 @@ export function Dashboard({ data, onOpenOrder, onUpload, onViewOrders, onOpenChe
     { label: 'Planned weight', value: `${data.kpis.total_weight_kg} kg`, caption: 'Across saved plans', icon: Scale },
   ]
   return <div className="page dashboard-page">
-    <header className="page-header"><div><h1>Dashboard</h1><p>Organize your orders and make the most of every box.</p></div></header>
+    <header className="page-header"><div><h1>{greeting}{name ? `, ${name} 🖐🏼` : ''}</h1><p>Organize your orders and make the most of every box.</p></div></header>
     <Card className="efficiency-card">
       <div className="efficiency-chart"><h2>Packing efficiency</h2>
         {series.length ? <ChartContainer config={{value:{label:'Utilization',color:'#242424'}}} className="h-44 w-full" aria-label="Utilization of the latest calculated orders">

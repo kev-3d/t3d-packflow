@@ -79,7 +79,8 @@ export function packageFromApi(row: ApiChecklistPackage): Package {
 
 /** The card title: the tracking number, or the PO while the shipment has none. */
 export function packageTitle(pkg: Pick<Package, 'tracking' | 'po' | 'id'>): string {
-  return pkg.tracking || pkg.po || `Shipment ${pkg.id}`
+  // The PO is what the warehouse calls an order by; the tracking number only when there is no PO.
+  return pkg.po || pkg.tracking || `Shipment ${pkg.id}`
 }
 
 export function carrierLabel(carrier: Carrier): string {
@@ -134,8 +135,9 @@ export function daysBetween(fromIso: string, toIso: string): number {
 const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 const weekdayLong = new Intl.DateTimeFormat('en-US', { weekday: 'long' })
 const weekdayShort = new Intl.DateTimeFormat('en-US', { weekday: 'short' })
-const dayMonth = new Intl.DateTimeFormat('en-US', { day: 'numeric', month: 'short' })
-const longDate = new Intl.DateTimeFormat('en-US', { weekday: 'long', day: 'numeric', month: 'long' })
+
+/** "2026-11-24" -> "24/11/2026": dates are shown as dd/mm/yyyy (same rule as src/dates.ts). */
+const formatDate = (iso: string) => { const [y, m, d] = iso.split('-'); return y && m && d ? `${d}/${m}/${y}` : iso }
 
 const stripDot = (text: string) => text.replace(/\./g, '')
 
@@ -148,20 +150,20 @@ export function dayLabel(iso: string, today: string): string {
   return capitalize(weekdayLong.format(parseIsoDate(iso)))
 }
 
-/** "24 nov" */
+/** "24/11/2026" */
 export function shortDate(iso: string): string {
-  return stripDot(dayMonth.format(parseIsoDate(iso)))
+  return formatDate(iso)
 }
 
-/** "Today", or "Wed 25" — compact and unambiguous next to a time slot. */
+/** "Today", or "Wed 25/11/2026" — unambiguous next to a time slot. */
 export function compactDayLabel(iso: string, today: string): string {
   if (iso === today) return 'Today'
-  const date = parseIsoDate(iso)
-  return `${capitalize(stripDot(weekdayShort.format(date)))} ${date.getDate()}`
+  return `${capitalize(stripDot(weekdayShort.format(parseIsoDate(iso))))} ${formatDate(iso)}`
 }
 
+/** "Thursday, 04/12/2026" */
 export function longDateLabel(iso: string): string {
-  return capitalize(longDate.format(parseIsoDate(iso)))
+  return `${capitalize(weekdayLong.format(parseIsoDate(iso)))}, ${formatDate(iso)}`
 }
 
 /* ---------- reducer ---------- */
@@ -484,4 +486,28 @@ export function selectDayTabs(packages: Package[], today: string, horizon = 5): 
     })
   }
   return tabs
+}
+
+/* ---------- Pickup e-mail attachments (mirrors the server limits) ---------- */
+
+export type AttachmentLimits = { max_files: number; max_bytes: number; extensions: string[] }
+
+/** Why these files cannot be attached, or null. `extra` counts files added by the server (the packing list). */
+export function attachmentProblem(files: { name: string; size: number }[], limits: AttachmentLimits, extra = 0): string | null {
+  if (files.length + extra > limits.max_files) return `Attach at most ${limits.max_files} files.`
+  for (const file of files) {
+    const extension = file.name.includes('.') ? file.name.slice(file.name.lastIndexOf('.')).toLowerCase() : ''
+    if (!limits.extensions.includes(extension)) return `${file.name}: file type not allowed (PDF, images, Excel, Word, CSV or text).`
+    if (file.size === 0) return `${file.name} is empty.`
+  }
+  if (files.reduce((total, file) => total + file.size, 0) > limits.max_bytes) {
+    return `Attachments are too large: ${Math.round(limits.max_bytes / 1024 / 1024)} MB in total at most.`
+  }
+  return null
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }
