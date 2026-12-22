@@ -483,7 +483,8 @@ def render_packing_list_pdf(shipment: dict[str, Any]) -> bytes:
     summary = (f"Total no. of boxes: {totals['boxes']}\n"
                f"Total units: {totals['units']}\n"
                f"Total net weight: {_kg(totals['net_weight_kg'])} kg\n"
-               f"Total gross weight: {_kg(totals['gross_weight_kg'])} kg")
+               f"Total gross weight: {_kg(totals['gross_weight_kg'])} kg\n"
+               f"Total gross volume: {_kg(totals['volume_m3'])} m³")
     if shipment.get("additional_info"):
         summary += f"\n\n{shipment['additional_info']}"
     footer = Table([[

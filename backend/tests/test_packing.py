@@ -3,11 +3,18 @@ import unittest
 
 from app.packing import (
     BoxSpec,
+    ManualContentsError,
     PackedBox,
     PackingSettings,
     Placement,
     Unit,
+    _Packer,
+    new_box,
     pack_in_chosen_boxes,
+    pack_manual_contents,
+    pack_manual_layout,
+    move_unit_in_layout,
+    support_check,
     pack_order,
     place_unit,
     simulate_box,
@@ -75,12 +82,14 @@ class ReferenceRulesTests(unittest.TestCase):
         self.assertEqual(pack_order(rows, [box(1, (10, 10, 20))], settings=EXACT)["box_count"], 1)
 
     def test_wall_allowance_reduces_the_usable_carton(self):
-        # F3: a 10 cm cube does not fit a 10 cm carton once 0.5 cm per side is reserved.
+        # The engine still supports an allowance, but the app uses none: the default is 0 cm.
         rows = [item()]
-        self.assertEqual(pack_order(rows, [box(1, (10, 10, 10))], settings=EXACT)["status"], "complete")
-        result = pack_order(rows, [box(1, (10, 10, 10))])
+        self.assertEqual(PackingSettings().allowance_cm, 0)
+        self.assertEqual(pack_order(rows, [box(1, (10, 10, 10))])["status"], "complete")
+        reserved = PackingSettings(allowance_cm=0.5)
+        result = pack_order(rows, [box(1, (10, 10, 10))], settings=reserved)
         self.assertEqual(result["status"], "partial")
-        fits = pack_order(rows, [box(1, (11, 11, 11))])
+        fits = pack_order(rows, [box(1, (11, 11, 11))], settings=reserved)
         self.assertEqual(fits["boxes"][0]["placements"][0]["position"], [0.5, 0.5, 0.5])
         self.assertEqual(fits["boxes"][0]["usable_dimensions_cm"], [10, 10, 10])
 
@@ -162,6 +171,168 @@ class ReferenceCapacityTests(unittest.TestCase):
         self.assertEqual(result["status"], "complete")
         self.assertEqual(result["box_count"], 2)
         self.assertTrue(all(len(b["placements"]) <= 12 for b in result["boxes"]))
+
+class BoxSelectionTests(unittest.TestCase):
+    """Volume rule, joined support surfaces and the last-carton rescue."""
+
+    def test_order_that_fits_by_volume_and_shape_goes_in_one_box(self):
+        rows = [item("A", quantity=6, dims=(10, 10, 10)), item("B", quantity=2, dims=(20, 10, 5))]
+        # 8 L of products and a 9 L box: the slabs lie across the tops of two cubes each.
+        boxes = [box(1, (10, 10, 10)), box(2, (30, 20, 15), max_weight=20)]
+        result = pack_order(rows, boxes, "fewest_boxes", settings=EXACT)
+        self.assertEqual([b["box_code"] for b in result["boxes"]], ["B2"])
+        self.assertTrue(result["verification"]["passed"])
+
+    def test_neighbouring_tops_of_the_same_height_form_one_shelf(self):
+        spec = BoxSpec(1, "B", "B", 20, 10, 15, 0, 20)
+        packed = new_box(spec, EXACT)
+        cube = lambda uid: Unit(uid, "C", "C", 10, 10, 10, 0.1)  # noqa: E731
+        self.assertTrue(place_unit(packed, cube("c1")))
+        self.assertTrue(place_unit(packed, cube("c2")))
+        slab = Unit("s", "S", "S", 20, 10, 5, 0.1, rotation_allowed=False)
+        self.assertTrue(place_unit(packed, slab))  # rests on both cubes at once
+        self.assertEqual(verify_plan([packed], [], [p.unit for p in packed.placements], EXACT), [])
+
+    def test_last_box_units_move_into_the_gaps_of_the_others(self):
+        spec = BoxSpec(1, "B", "B", 20, 10, 10, 0, 20)
+        a, b = new_box(spec, EXACT), new_box(spec, EXACT)
+        place_unit(a, Unit("u1", "C", "C", 10, 10, 10, 0.1))
+        place_unit(b, Unit("u2", "C", "C", 10, 10, 10, 0.1))
+        plan = _Packer([spec], EXACT).absorb_emptiest([a, b])
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(len(plan[0].placements), 2)
+        self.assertEqual(verify_plan(plan, [], [Unit("u1", "C", "C", 10, 10, 10, 0.1), Unit("u2", "C", "C", 10, 10, 10, 0.1)], EXACT), [])
+
+    def test_extra_boxes_come_with_the_volume_reason(self):
+        result = pack_order([item(quantity=12, dims=(10, 10, 10))], [box(1, (20, 20, 20), max_weight=20)], settings=EXACT)
+        self.assertEqual(result["box_count"], 2)
+        reasons = [s["detail"] for s in result["suggestions"] if s["title"] == "Why more than one box"]
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("at least 2 boxes are needed by volume", reasons[0])
+
+
+class ManualContentsTests(unittest.TestCase):
+    rows = [item("A", quantity=4, dims=(10, 10, 10), weight=1), item("B", quantity=2, dims=(10, 10, 10), weight=1)]
+    boxes = [box(1, (20, 20, 10), max_weight=20), box(2, (20, 10, 10), max_weight=20)]
+
+    def test_each_box_holds_exactly_the_chosen_contents(self):
+        manual = [{"box_type_id": 1, "items": {"A": 3, "B": 1}}, {"box_type_id": 2, "items": {"A": 1, "B": 1}}]
+        result = pack_manual_contents(self.rows, self.boxes, manual, settings=EXACT)
+        self.assertEqual([b["box_code"] for b in result["boxes"]], ["B1", "B2"])
+        self.assertEqual({i["sku"]: i["quantity"] for i in result["boxes"][0]["items"]}, {"A": 3, "B": 1})
+        self.assertEqual(result["manual_contents"][1], {"box_type_id": 2, "items": {"A": 1, "B": 1}})
+        self.assertTrue(result["verification"]["passed"])
+
+    def test_a_box_without_type_gets_the_smallest_that_holds_it(self):
+        manual = [{"box_type_id": 1, "items": {"A": 4}}, {"box_type_id": None, "items": {"B": 2}}]
+        result = pack_manual_contents(self.rows, self.boxes, manual, settings=EXACT)
+        self.assertEqual(result["boxes"][1]["box_code"], "B2")
+
+    def test_contents_that_do_not_fit_are_rejected_with_the_reason(self):
+        with self.assertRaises(ManualContentsError) as error:
+            pack_manual_contents(self.rows, self.boxes, [{"box_type_id": 2, "items": {"A": 4, "B": 2}}], settings=EXACT)
+        self.assertIn("Box 1 (B2)", str(error.exception))
+        heavy = [item("A", quantity=4, dims=(10, 10, 10), weight=6)]
+        with self.assertRaises(ManualContentsError) as error:
+            pack_manual_contents(heavy, self.boxes, [{"box_type_id": 1, "items": {"A": 4}}], settings=EXACT)
+        self.assertIn("over the 20 kg limit", str(error.exception))
+
+    def test_every_unit_must_be_in_a_box(self):
+        with self.assertRaises(ManualContentsError) as error:
+            pack_manual_contents(self.rows, self.boxes, [{"box_type_id": 1, "items": {"A": 4}}], settings=EXACT)
+        self.assertIn("2 × B are not in any box", str(error.exception))
+
+
+class ManualLayoutTests(unittest.TestCase):
+    rows = [item("A", quantity=2, dims=(10, 10, 10), weight=1), item("F", quantity=1, dims=(10, 10, 10), weight=1, fragile=1)]
+    boxes = [box(1, (20, 10, 20), max_weight=20), box(2, (10, 10, 10), max_weight=20)]
+
+    def layout(self, *boxes):
+        return [{"box_type_id": type_id, "placements": [{"sku": sku, "position": list(pos), "dimensions": [10, 10, 10]}
+                                                         for sku, pos in units]} for type_id, units in boxes]
+
+    def test_units_stay_where_they_were_placed(self):
+        layout = self.layout((1, [("A", (0, 0, 0)), ("A", (0, 0, 10)), ("F", (10, 0, 0))]))
+        result = pack_manual_layout(self.rows, self.boxes, layout)
+        self.assertEqual([p["position"] for p in result["boxes"][0]["placements"]], [[0, 0, 0], [0, 0, 10], [10, 0, 0]])
+        self.assertEqual(result["boxes"][0]["free_spaces"], [])
+        self.assertEqual(result["manual_layout"][0]["placements"][1]["position"], [0, 0, 10])
+        self.assertTrue(result["verification"]["passed"])
+
+    def test_a_unit_can_go_to_another_box(self):
+        layout = self.layout((1, [("A", (0, 0, 0)), ("F", (10, 0, 0))]), (2, [("A", (0, 0, 0))]))
+        result = pack_manual_layout(self.rows, self.boxes, layout)
+        self.assertEqual([b["box_code"] for b in result["boxes"]], ["B1", "B2"])
+
+    def test_invalid_layouts_name_the_units(self):
+        cases = {
+            "overlaps": [("A", (0, 0, 0)), ("A", (5, 0, 0)), ("F", (10, 0, 10))],
+            "sticks out": [("A", (0, 0, 0)), ("A", (15, 0, 0)), ("F", (0, 0, 10))],
+            "rests on the units below": [("A", (0, 0, 0)), ("A", (10, 0, 5)), ("F", (0, 0, 10))],
+            "which is fragile": [("F", (0, 0, 0)), ("A", (0, 0, 10)), ("A", (10, 0, 0))],
+        }
+        for expected, units in cases.items():
+            with self.subTest(expected), self.assertRaises(ManualContentsError) as error:
+                pack_manual_layout(self.rows, self.boxes, self.layout((1, units)))
+            self.assertIn(expected, str(error.exception))
+        with self.assertRaises(ManualContentsError) as error:
+            pack_manual_layout(self.rows, self.boxes, self.layout((1, [("A", (0, 0, 0)), ("F", (10, 0, 0))])))
+        self.assertIn("1 × A is not in any box", str(error.exception))
+
+    def test_a_unit_may_overhang_when_most_of_it_rests_on_the_units_below(self):
+        rows = [item("A", quantity=2, dims=(10, 10, 10), weight=1)]
+        # 50 % of the upper cube rests on the lower one: allowed.
+        result = pack_manual_layout(rows, self.boxes, self.layout((1, [("A", (0, 0, 0)), ("A", (5, 0, 10))])))
+        self.assertEqual(result["boxes"][0]["placements"][1]["position"], [5, 0, 10])
+        # 30 %: below the 40 % minimum.
+        with self.assertRaises(ManualContentsError) as error:
+            pack_manual_layout(rows, self.boxes, self.layout((1, [("A", (0, 0, 0)), ("A", (7, 0, 10))])))
+        self.assertIn("less than 40%", str(error.exception))
+        # The engine itself keeps stacking with full support.
+        self.assertEqual(PackingSettings().manual_min_support, 0.4)
+
+    def test_the_centre_must_be_over_the_units_below(self):
+        unit = Unit("u", "A", "A", 10, 10, 10, 1)
+        below = [Placement(unit, 0, 0, 0, 4, 10, 10)]
+        top = Placement(unit, 0, 0, 10, 10, 10, 10)
+        # 40 % rests on a strip on one side: the centre (x = 5) is past its edge (x = 4).
+        self.assertEqual(support_check(top, below + [top], 0, 0.3), ("centre", None))
+        # Two strips at both ends hold the centre between them.
+        both = below + [Placement(unit, 6, 0, 0, 4, 10, 10)]
+        self.assertIsNone(support_check(top, both + [top], 0, 0.6))
+        self.assertEqual(support_check(top, both + [top], 0, 1.0), ("area", None))
+
+    def test_editing_contents_keeps_a_layout_arranged_by_hand(self):
+        rows = [item("A", quantity=3, dims=(10, 10, 10), weight=1)]
+        before = self.layout((1, [("A", (10, 0, 0)), ("A", (10, 0, 10))]), (2, [("A", (0, 0, 0))]))
+        manual = [{"box_type_id": 1, "items": {"A": 3}}, {"box_type_id": 2, "items": {}}]
+        result = pack_manual_contents(rows, self.boxes, manual, previous=before)
+        positions = [p["position"] for p in result["boxes"][0]["placements"]]
+        # The two units already there stay put; the added one goes in the free gap.
+        self.assertEqual(positions, [[10, 0, 0], [10, 0, 10], [0, 0, 0]])
+        self.assertEqual(result["manual_layout"][0]["placements"][2]["position"], [0, 0, 0])
+        # Without the previous layout the box is packed from scratch, as before.
+        self.assertNotIn("manual_layout", pack_manual_contents(rows, self.boxes, manual))
+
+    def test_a_product_that_must_stay_upright_cannot_be_laid_down(self):
+        rows = [item("U", dims=(4, 4, 12), rotation_allowed=0)]
+        layout = [{"box_type_id": 1, "placements": [{"sku": "U", "position": [0, 0, 0], "dimensions": [12, 4, 4]}]}]
+        with self.assertRaises(ManualContentsError) as error:
+            pack_manual_layout(rows, self.boxes, layout)
+        self.assertIn("may not be packed", str(error.exception))
+
+    def test_move_to_another_box_finds_the_first_gap(self):
+        layout = self.layout((1, [("A", (0, 0, 0)), ("F", (10, 0, 0))]), (2, [("A", (0, 0, 0))]))
+        # Box 2 is full: no gap for another unit.
+        with self.assertRaises(ManualContentsError) as error:
+            move_unit_in_layout(self.rows, self.boxes, layout, 0, 0, 1)
+        self.assertIn("no free gap", str(error.exception))
+        # Back into box 1: it goes on top of A (not on the fragile F).
+        moved = move_unit_in_layout(self.rows, self.boxes, layout, 1, 0, 0)
+        self.assertEqual((moved["box"], moved["position"]), (0, [0, 0, 10]))
+        fresh = move_unit_in_layout(self.rows, self.boxes, layout, 0, 1, None)
+        self.assertEqual((fresh["box"], fresh["box_code"], fresh["position"]), (2, "B2", [0, 0, 0]))
+
 
 if __name__ == "__main__":
     unittest.main()

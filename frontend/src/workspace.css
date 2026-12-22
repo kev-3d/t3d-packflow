@@ -59,8 +59,13 @@ button, a, input, select, textarea, summary { scroll-margin: 90px; }
 .search-results > button:hover { background:#F5F5F3; }
 .search-results > button span { font-size:12px; color:var(--muted); }
 
-/* Tablet: one row — brand, scrolling menubar, actions. The search opens over the menubar. */
+/* Tablet (768–1099px) keeps the two-row bar so all seven sections fit without scrolling.
+   From 1100px everything sits on one row — brand, menubar, actions. The search opens over the menubar. */
 @media (min-width:768px) {
+  .topbar { padding:10px 24px; padding-top:max(10px, env(safe-area-inset-top)); }
+  .topbar-nav { margin:0 -24px; padding:0 24px; }
+}
+@media (min-width:1100px) {
   .topbar { grid-template-columns:auto minmax(0,1fr) auto; grid-template-areas:"brand nav tools"; gap:12px; min-height:64px; padding:10px 24px; padding-top:max(10px, env(safe-area-inset-top)); }
   .topbar-nav { margin:0; padding:0; }
   .workspace-tools { gap:8px; }
@@ -78,8 +83,8 @@ button, a, input, select, textarea, summary { scroll-margin: 90px; }
   .new-order-button { padding-inline:16px; }
   .new-order-button > span { display:inline; }
 }
-/* Wide desktop: permanent search field and menubar icons. */
-@media (min-width:1536px) {
+/* Wide desktop: permanent search field and menubar icons (they need ~1700px to fit beside the brand). */
+@media (min-width:1700px) {
   .topbar-menubar-trigger svg { display:block; }
   .workspace-search, .workspace-search:focus-within, .workspace-search:has(input:not(:placeholder-shown)) { position:relative; width:240px; height:44px; }
   .workspace-search > svg, .workspace-search:focus-within > svg, .workspace-search:has(input:not(:placeholder-shown)) > svg { left:15px; top:auto; }
@@ -230,3 +235,74 @@ input::placeholder, textarea::placeholder { color:#737373; }
 .review-product-fields label, .manual-fields label { @apply text-sm font-medium; }
 @media (max-width:570px) { .plan-kpis { gap:10px; }.plan-kpis article { padding:16px; } }
 .ingest-modes button.active { background:#EDEDEB; border-color:#737373; box-shadow:none; }
+
+/* Order statuses after Save & Finish (they follow the package on the Checklist). */
+.status-pill--ready_to_pack { color: #8A3D04 !important; background: #FEF4E4; border-color: #F3D9B1; }
+.status-pill--ready_to_pack i { background: #B45309; }
+.status-pill--boxed { color: #1E3FA8 !important; background: #EBF1FE; border-color: #C9D6FA; }
+.status-pill--boxed i { background: #1D4ED8; }
+.status-pill--waiting_for_courier { color: #5B21B6 !important; background: #F2ECFE; border-color: #DACBFB; }
+.status-pill--waiting_for_courier i { background: #6D28D9; }
+.status-pill--shipped { color: #166534 !important; background: #E9F6EC; border-color: #BFE3C9; }
+.status-pill--shipped i { background: #166534; }
+
+/* ───────── Responsive pass: tablet (571–1099px) and phone (≤570px) ───────── */
+
+/* Purchase orders table: drop secondary columns as the width shrinks instead of squeezing ten. */
+.full-order-table > .order-list-row > span:first-child { flex-wrap:wrap; row-gap:4px; }
+@media (min-width:571px) and (max-width:1366px) {
+  /* Hide: units, boxes, created by. */
+  .full-table-head, .full-order-table > .order-list-row { grid-template-columns:minmax(150px,1.4fr) minmax(0,1.1fr) 88px minmax(100px,.9fr) 124px 88px auto; gap:12px; }
+  .full-table-head > span:nth-child(4), .full-table-head > span:nth-child(5), .full-table-head > span:nth-child(9),
+  .full-order-table > .order-list-row > :nth-child(4), .full-order-table > .order-list-row > :nth-child(5), .full-order-table > .order-list-row > :nth-child(9) { display:none; }
+  .full-order-table > .order-list-row > span:first-child .priority-badge, .full-order-table > .order-list-row > span:first-child .priority-select { margin-left:0; }
+}
+@media (min-width:571px) and (max-width:900px) {
+  /* Tablet portrait: also drop date and created at. */
+  .full-table-head, .full-order-table > .order-list-row { grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) 96px 124px auto; }
+  .full-table-head > span:nth-child(3), .full-table-head > span:nth-child(8),
+  .full-order-table > .order-list-row > :nth-child(3), .full-order-table > .order-list-row > :nth-child(8) { display:none; }
+}
+@media (max-width:570px) {
+  /* Phone: a compact card — order + actions / customer / utilization + status / created. */
+  .full-order-table > .order-list-row { grid-template-columns:minmax(0,1fr) auto; gap:6px 10px; padding:12px 14px; }
+  .full-order-table > .order-list-row > span:first-child { grid-column:1; grid-row:1; }
+  .full-order-table > .order-list-row > .order-actions { grid-column:2; grid-row:1; gap:0; }
+  .full-order-table > .order-list-row > span:nth-child(2) { display:block; grid-column:1 / -1; grid-row:2; }
+  .full-order-table > .order-list-row > span:nth-child(6) { display:flex; align-items:center; gap:7px; grid-column:1; grid-row:3; }
+  .full-order-table > .order-list-row > :nth-child(7) { grid-column:2; grid-row:3; justify-self:end; }
+  .full-order-table > .order-list-row > .order-created { display:flex; gap:6px; align-items:baseline; grid-column:1 / -1; grid-row:4; }
+  .order-actions .order-action { width:36px; height:36px; min-height:36px; }
+}
+@media (max-width:570px) and (pointer:coarse) { .order-actions .order-action { width:40px; height:40px; min-height:40px; } }
+
+/* Export: filters stack cleanly; the country list can't stretch the toolbar. */
+.export-filters select { max-width:220px; }
+@media (max-width:1099px) { .export-tools > label { width:100%; } }
+@media (max-width:570px) {
+  .export-filters { display:grid; grid-template-columns:1fr 1fr; width:100%; gap:10px; }
+  .export-filters label { flex-direction:column; align-items:stretch; gap:4px; min-width:0; }
+  .export-filters .date-input, .export-filters select { width:100%; max-width:none; min-width:0; }
+  .export-filters .export-pending { grid-column:1 / -1; flex-direction:row; align-items:center; justify-content:flex-start; gap:8px; }
+  .export-filters .export-pending input { flex:none; width:auto; }
+}
+
+/* Users: the invite form wraps to two columns on tablet so the role picker isn't covered. */
+.users-form label { min-width:0; }
+.users-form label > input:not([type="checkbox"]), .users-form label > select { width:100%; min-width:0; }
+@media (min-width:721px) and (max-width:1099px) {
+  .users-form { grid-template-columns:1fr 1fr; }
+  .users-form > button { justify-self:start; }
+}
+
+/* Order detail → Packing list: keep the line inputs readable (the table scrolls) and the TSCA block inside its panel. */
+.tsca-layout > * { min-width:0; }
+@media (max-width:1099px) { .pl-lines .pl-table { min-width:760px; } }
+
+/* Clients: the wordmark pagination fits a 360–400px phone. */
+@media (max-width:420px) {
+  .wordmark-pagination__letters, .wordmark-pagination__o, .wordmark-pagination__glyph { font-size:19px; height:26px; }
+  .wordmark-pagination__glyph svg { width:18px; height:18px; }
+  .wordmark-pagination__edge { min-width:34px; }
+  .topbar-brand strong { font-size:18px; }
+}

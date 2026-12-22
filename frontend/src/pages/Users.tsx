@@ -5,6 +5,7 @@ import { useCurrentUser } from '../auth'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import type { AppUser, Role } from '../types'
+import { SlackNotifications } from '../components/SlackNotifications'
 import { formatDateTime } from '../dates'
 
 const dateTime = (value: string | null) => value ? formatDateTime(value) : 'Never'
@@ -126,6 +127,7 @@ export function Users({ notify }: { notify: (message: string, error?: boolean) =
           </table>
         </div>
       </section>
+      <SlackNotifications notify={notify} />
     </div>
   )
 }

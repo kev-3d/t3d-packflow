@@ -1,15 +1,15 @@
-import { AlertTriangle, Box, CalendarDays, ChevronDown, Clock, LoaderCircle, PackageCheck, PackageOpen, Truck } from 'lucide-react'
+import { AlertTriangle, Box, CalendarDays, ChevronDown, Clock, LoaderCircle, PackageCheck, PackageOpen, Truck, Zap } from 'lucide-react'
 import { useEffect, useId, useState, type MouseEvent } from 'react'
 import { api, type PackageItems } from '../../api'
 import {
-  boxLabel, carrierLabel, compactDayLabel, countryName, packageTitle, parsePickupValue, pickupValue, splitMatches, urgencyOf,
+  boxLabel, carrierLabel, compactDayLabel, countryName, packageTitle, parsePickupValue, pickedUpLabel, pickupValue, splitMatches, urgencyOf, isHighPriority,
   type Carrier, type Package, type Urgency,
 } from '../../checklist/model'
 import { keepFocusInScope, setDragPackage, useChecklist } from './context'
 import { PoPlanDialog } from './PoPlanDialog'
 
 /** Where the card is rendered decides its single action. */
-export type CardPlacement = 'por_empacar' | 'empacados' | 'schedule'
+export type CardPlacement = 'por_empacar' | 'empacados' | 'retirados' | 'schedule'
 
 export function Highlight({ text }: { text: string }) {
   const { query } = useChecklist()
@@ -55,6 +55,16 @@ function PickupSelect({ pkg }: { pkg: Package }) {
   )
 }
 
+/** When the carrier collected the package (no action: a pickup is undone from its toast, right after confirming). */
+function PickedUpStamp({ pkg }: { pkg: Package }) {
+  const { today } = useChecklist()
+  return (
+    <span className="ck-picked" title={pkg.pickedUpAt ? new Date(pkg.pickedUpAt).toLocaleString() : undefined}>
+      <Truck aria-hidden="true" size={15} />Picked up · {pickedUpLabel(pkg.pickedUpAt, today)}
+    </span>
+  )
+}
+
 function CardAction({ pkg, placement }: { pkg: Package; placement: CardPlacement }) {
   const { actions } = useChecklist()
   const run = (action: () => void) => (event: MouseEvent<HTMLButtonElement>) => {
@@ -70,6 +80,7 @@ function CardAction({ pkg, placement }: { pkg: Package; placement: CardPlacement
     )
   }
   if (placement === 'empacados') return <PickupSelect pkg={pkg} />
+  if (placement === 'retirados') return <PickedUpStamp pkg={pkg} />
 
   if (pkg.status !== 'empacado') {
     return (
@@ -147,7 +158,7 @@ export function PackageCard({ pkg, placement }: { pkg: Package; placement: CardP
   const [open, setOpen] = useState(false)
   const [planOpen, setPlanOpen] = useState(false)
   const urgency = urgencyOf(pkg, today)
-  const draggable = placement !== 'schedule'
+  const draggable = placement === 'por_empacar' || placement === 'empacados'
 
   // A click anywhere on the card opens it, except on its own controls (action button, pickup selector).
   const onCardClick = (event: MouseEvent<HTMLElement>) => {
@@ -159,6 +170,7 @@ export function PackageCard({ pkg, placement }: { pkg: Package; placement: CardP
     <article
       className="ck-card"
       data-urgency={urgency ?? undefined}
+      data-priority={isHighPriority(pkg) ? 'high' : undefined}
       data-open={open || undefined}
       aria-labelledby={titleId}
       draggable={draggable}
@@ -198,6 +210,7 @@ export function PackageCard({ pkg, placement }: { pkg: Package; placement: CardP
       {open && <OrderItems pkg={pkg} id={itemsId} />}
       {planOpen && <PoPlanDialog pkg={pkg} onClose={() => setPlanOpen(false)} />}
       <footer className="ck-card__foot">
+        {isHighPriority(pkg) && <span className="ck-tag ck-tag--high"><Zap aria-hidden="true" size={14} />High priority</span>}
         {urgency && <UrgencyTag urgency={urgency} />}
         <CardAction pkg={pkg} placement={placement} />
       </footer>

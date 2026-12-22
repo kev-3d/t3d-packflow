@@ -13,11 +13,11 @@ from fastapi import UploadFile
 
 from app import database
 from app.checklist_routes import (
-    ChecklistAction, confirm_pickup, list_checklist, pickup_email_draft, resend_pickup_email, update_checklist,
+    ChecklistAction, checklist_items, confirm_pickup, list_checklist, pickup_email_draft, resend_pickup_email, update_checklist,
 )
-from app.shipments_routes import ShipmentCreate, create_shipment, ensure_order_shipment
+from app.shipments_routes import ShipmentCreate, create_shipment, delete_shipment, ensure_order_shipment, order_status_for
 
-SMTP_ENV = {"SMTP_USER": "shipping@thought3d.com", "SMTP_PASSWORD": "", "EMAIL_FROM": "shipping@thought3d.com"}
+SMTP_ENV = {"SMTP_USER": "shipping@thought3d.com", "SMTP_PASSWORD": "app-password", "EMAIL_FROM": "shipping@thought3d.com"}
 
 
 class ChecklistTest(unittest.TestCase):
@@ -80,6 +80,23 @@ class ChecklistTest(unittest.TestCase):
         self.assertEqual(undone["status"], "packed")
         self.assertIsNone(undone["picked_up_at"])
 
+    def test_packed_at_is_recorded_for_the_digests(self):
+        _, shipment_id = self.finished_order()
+
+        def packed_at():
+            with database.connect() as db:
+                return db.execute("SELECT packed_at FROM shipments WHERE id = ?", (shipment_id,)).fetchone()["packed_at"]
+
+        self.assertIsNone(packed_at())
+        self.act(shipment_id, "pack")
+        stamped = packed_at()
+        self.assertIsNotNone(stamped)
+        self.act(shipment_id, "pick_up")
+        self.act(shipment_id, "undo_pick_up")
+        self.assertEqual(packed_at(), stamped)  # pickup and its undo keep it
+        self.act(shipment_id, "unpack")
+        self.assertIsNone(packed_at())
+
     def test_pickup_requires_packed(self):
         _, shipment_id = self.finished_order()
         with self.assertRaises(HTTPException) as caught:
@@ -98,12 +115,70 @@ class ChecklistTest(unittest.TestCase):
             self.act(9999, "pack")
         self.assertEqual(caught.exception.status_code, 404)
 
+    def test_recent_pickups_stay_for_the_picked_up_column(self):
+        from datetime import datetime, timedelta, timezone
+        _, shipment_id = self.finished_order()
+        three_days_ago = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat(timespec="seconds")
+        with database.connect() as db:
+            db.execute("UPDATE shipments SET pack_status = 'picked_up', picked_up_at = ? WHERE id = ?", (three_days_ago, shipment_id))
+        self.assertEqual([(p["id"], p["status"]) for p in list_checklist()], [(shipment_id, "picked_up")])
+
     def test_old_pickups_leave_the_board(self):
         _, shipment_id = self.finished_order()
         with database.connect() as db:
             db.execute("UPDATE shipments SET pack_status = 'picked_up', picked_up_at = '2026-01-01T09:00:00+00:00' WHERE id = ?",
                        (shipment_id,))
         self.assertEqual(list_checklist(), [])
+
+    def order_status(self, order_id):
+        with database.connect() as db:
+            return db.execute("SELECT status FROM orders WHERE id = ?", (order_id,)).fetchone()["status"]
+
+    def test_po_status_follows_the_package(self):
+        order_id, shipment_id = self.finished_order()
+        self.assertEqual(self.order_status(order_id), "ready_to_pack")            # Save & Finish
+        self.act(shipment_id, "pack")
+        self.assertEqual(self.order_status(order_id), "boxed")                    # Packed
+        self.act(shipment_id, "assign_pickup", pickup_date="2026-12-11", pickup_slot="morning")
+        self.assertEqual(self.order_status(order_id), "waiting_for_courier")      # in Pickups by day
+        confirm_pickup(shipment_id, send_email=False, to="", subject="", note="", attach_packing_list=False, files=[])
+        self.assertEqual(self.order_status(order_id), "shipped")                  # Confirm without e-mail
+        self.act(shipment_id, "undo_pick_up")
+        self.assertEqual(self.order_status(order_id), "waiting_for_courier")
+        self.act(shipment_id, "pick_up")
+        self.assertEqual(self.order_status(order_id), "shipped")                  # the plain pick-up action too
+
+    def test_po_status_on_unpack_and_removal(self):
+        order_id, shipment_id = self.finished_order()
+        self.act(shipment_id, "assign_pickup", pickup_date="2026-12-11", pickup_slot=None)
+        # A day without packing first keeps the PO waiting for packing.
+        self.assertEqual(self.order_status(order_id), "ready_to_pack")
+        self.act(shipment_id, "pack")
+        self.assertEqual(self.order_status(order_id), "waiting_for_courier")
+        self.act(shipment_id, "unpack")
+        self.assertEqual(self.order_status(order_id), "ready_to_pack")
+        # Removing the shipment from Export puts the order back to "packing plan ready".
+        delete_shipment(shipment_id)
+        self.assertEqual(self.order_status(order_id), "packed")
+
+    def test_order_status_mapping(self):
+        self.assertEqual(order_status_for("to_pack", None), "ready_to_pack")
+        self.assertEqual(order_status_for("to_pack", "2026-12-11"), "ready_to_pack")
+        self.assertEqual(order_status_for("packed", None), "boxed")
+        self.assertEqual(order_status_for("packed", "2026-12-11"), "waiting_for_courier")
+        self.assertEqual(order_status_for("picked_up", "2026-12-11"), "shipped")
+
+    def test_items_of_a_package(self):
+        _, shipment_id = self.finished_order(quantity=7)
+        items = checklist_items(shipment_id)
+        self.assertEqual([{k: v for k, v in line.items() if k != "id"} for line in items["lines"]],
+                         [{"product": "X", "quantity": 7, "unit_weight_kg": 1.0}])
+        self.assertEqual(items["units"], 7)
+        manual = create_shipment(ShipmentCreate(ship_date="2026-11-24", client="Trade show", destination="ES"), user=None)
+        self.assertEqual(checklist_items(manual["id"]), {"lines": [], "units": 0})
+        with self.assertRaises(HTTPException) as caught:
+            checklist_items(9999)
+        self.assertEqual(caught.exception.status_code, 404)
 
     def test_manual_shipment_without_order(self):
         shipment = create_shipment(ShipmentCreate(ship_date="2026-11-24", client="Trade show", destination="ES",
@@ -153,8 +228,10 @@ class PickupEmailTest(unittest.TestCase):
         self.assertEqual(draft["sender"], "shipping@thought3d.com")
         self.assertEqual(draft["subject"], "Your package has been picked up – PO PO-7001")
         self.assertEqual(draft["packing_list"], {"filename": "plan-PO7001.pdf"})
-        for expected in ("YOUR PACKAGE HAS BEEN PICKED UP", "PO-7001", "Germany", "Box 1 – B3"):
+        for expected in ("YOUR ORDER IS ON ITS WAY!", "PO-7001", "Boxes: 2", "- Glue: 5"):
             self.assertIn(expected, draft["preview"])
+        # The HTML preview embeds its images, since a browser cannot load cid: images.
+        self.assertIn("data:image/png;base64,", draft["preview_html"])
 
     def test_pickup_sends_email_with_attachments_and_ticks_export(self):
         upload = UploadFile(file=io.BytesIO(b"%PDF invoice"), filename="C:\\docs\\invoice.pdf")

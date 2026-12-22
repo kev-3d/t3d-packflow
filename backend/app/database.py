@@ -122,6 +122,10 @@ def _migrate_schema(db: Database) -> None:
         # Who created the order (mirrors schema/postgres/010_order_creator.sql).
         "created_by": "TEXT NOT NULL DEFAULT ''",
         "created_by_user_id": "INTEGER REFERENCES users(id) ON DELETE SET NULL",
+        # Packing priority set by an admin (mirrors schema/postgres/014_order_priority.sql).
+        "priority": "TEXT NOT NULL DEFAULT 'medium'",
+        "priority_set_by": "TEXT NOT NULL DEFAULT ''",
+        "priority_set_at": "TEXT",
     }
     item_columns = {
         "line_number": "INTEGER",
@@ -146,6 +150,14 @@ def _migrate_schema(db: Database) -> None:
     # Reference only (not enforced by packing): how many 50 ml / 250 ml products fit in the box in theory.
     _ensure_column(db, "box_types", "reference_50ml", "INTEGER")
     _ensure_column(db, "box_types", "reference_250ml", "INTEGER")
+    # What the order looked like at each save (mirrors schema/postgres/011_report_snapshot.sql).
+    _ensure_column(db, "analysis_reports", "snapshot_json", "TEXT")
+    _ensure_column(db, "slack_outbox", "order_id", "INTEGER")
+    _ensure_column(db, "slack_outbox", "thread_role", "TEXT")
+    _ensure_column(db, "slack_outbox", "root_status", "TEXT")
+    _ensure_column(db, "slack_outbox", "root_json", "TEXT")
+    _ensure_column(db, "slack_outbox", "slack_ts", "TEXT")
+    _ensure_column(db, "slack_outbox", "via", "TEXT")
     # TSCA certification: product number (EAN) and the wording printed on the declaration.
     _ensure_column(db, "products", "ean", "TEXT NOT NULL DEFAULT ''")
     _ensure_column(db, "products", "tsca_name", "TEXT NOT NULL DEFAULT ''")
@@ -160,6 +172,13 @@ def _migrate_schema(db: Database) -> None:
         db.execute("UPDATE shipments SET pack_status = 'picked_up', picked_up_at = ship_date "
                    "WHERE ship_date < date('now', 'localtime')")
     db.execute("CREATE INDEX IF NOT EXISTS shipments_pack_status_idx ON shipments (pack_status)")
+    # Digests (mirrors schema/postgres/015_digests.sql): when each package was packed.
+    if "packed_at" not in {row["name"] for row in db.execute("PRAGMA table_info(shipments)")}:
+        _ensure_column(db, "shipments", "packed_at", "TEXT")
+        db.execute("UPDATE shipments SET packed_at = updated_at "
+                   "WHERE packed_at IS NULL AND pack_status IN ('packed', 'picked_up')")
+    db.execute("CREATE INDEX IF NOT EXISTS shipments_packed_at_idx ON shipments (packed_at)")
+    db.execute("CREATE INDEX IF NOT EXISTS shipments_picked_up_at_idx ON shipments (picked_up_at)")
 
 
 def _apply_reference_packing_data(db: Database) -> None:

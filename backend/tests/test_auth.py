@@ -233,9 +233,11 @@ class RoleTests(AuthTestCase):
 
     def test_matrix_admin_only_routes(self):
         expected = {
-            ("DELETE", "/api/orders"), ("DELETE", "/api/orders/{order_id}"), ("PUT", "/api/settings/exporter"),
+            ("DELETE", "/api/orders"), ("DELETE", "/api/orders/{order_id}"), ("PUT", "/api/orders/{order_id}/priority"),
+            ("PUT", "/api/settings/exporter"),
             ("POST", "/api/catalog/products"), ("POST", "/api/catalog/boxes"),
             ("PUT", "/api/catalog/products/{product_id}"), ("PUT", "/api/catalog/boxes/{box_id}"), ("PUT", "/api/catalog/products/{product_id}/image"), ("DELETE", "/api/catalog/products/{product_id}/image"),
+            ("PUT", "/api/catalog/box-settings"),
             ("DELETE", "/api/catalog/products/{product_id}"), ("DELETE", "/api/catalog/boxes/{box_id}"),
             ("POST", "/api/catalog/{catalog_type}/import"), ("POST", "/api/clients/import"),
             ("PATCH", "/api/clients/{client_id}"), ("DELETE", "/api/clients"), ("DELETE", "/api/clients/{client_id}"),
@@ -244,6 +246,9 @@ class RoleTests(AuthTestCase):
             ("DELETE", "/api/shipments/{shipment_id}"),
             ("GET", "/api/admin/users"), ("POST", "/api/admin/users"),
             ("PATCH", "/api/admin/users/{user_id}"), ("POST", "/api/admin/users/{user_id}/invitation"),
+            ("GET", "/api/settings/slack"), ("PUT", "/api/settings/slack"), ("POST", "/api/settings/slack/test"),
+            ("GET", "/api/settings/slack/digests/{kind}/preview"), ("POST", "/api/settings/slack/digests/{kind}/send"),
+            ("GET", "/api/slack/outbox"), ("POST", "/api/slack/outbox/{outbox_id}/resend"),
         }
         self.assertEqual({(method, route.path) for method, route in self.admin_only_routes()}, expected)
 
@@ -256,6 +261,26 @@ class RoleTests(AuthTestCase):
                 self.assertEqual(self.client.request(method, path, headers=user).status_code, 403)
                 self.assertNotIn(self.client.request(method, path, headers=admin).status_code, (401, 403))
 
+    def test_only_admins_set_the_order_priority(self):
+        user = self.sign_in("user_ana", "ana@company.com")
+        admin = self.admin_headers()
+        created = self.client.post("/api/orders/manual", headers=user, json={
+            "order_number": "PO-PRIORITY", "client": "QA", "items": [{"description": "Guantes", "quantity": 2}]})
+        self.assertEqual(created.status_code, 201, created.text)
+        order_id = created.json()["id"]
+        self.assertEqual(created.json()["priority"], "medium")
+        url = f"/api/orders/{order_id}/priority"
+        self.assertEqual(self.client.put(url, headers=user, json={"priority": "high"}).status_code, 403)
+        self.assertEqual(self.client.put(url, headers=admin, json={"priority": "urgent"}).status_code, 422)
+        updated = self.client.put(url, headers=admin, json={"priority": "high"})
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["priority"], "high")
+        self.assertTrue(updated.json()["priority_set_by"])
+        self.assertTrue(updated.json()["priority_set_at"])
+        listed = next(o for o in self.client.get("/api/orders", headers=user).json() if o["id"] == order_id)
+        self.assertEqual(listed["priority"], "high")
+        self.assertEqual(self.client.get("/api/dashboard", headers=user).json()["kpis"]["high_priority_pending"], 1)
+
     def test_users_run_the_operational_workflow(self):
         user = self.sign_in("user_ana", "ana@company.com")
         created = self.client.post("/api/orders/email", headers=user,
@@ -263,8 +288,11 @@ class RoleTests(AuthTestCase):
         self.assertEqual(created.status_code, 201, created.text)
         order_id = created.json()["id"]
         self.assertEqual(self.client.post(f"/api/orders/{order_id}/analyze", headers=user).status_code, 200)
+        self.assertIsNone(self.client.get(f"/api/orders/{order_id}", headers=user).json()["plan"]["saved_at"])
         report = self.client.post(f"/api/orders/{order_id}/reports", headers=user)
         self.assertEqual(report.status_code, 201)
+        # Save & Finish marks the current plan as saved, which turns off the leave warning.
+        self.assertTrue(self.client.get(f"/api/orders/{order_id}", headers=user).json()["plan"]["saved_at"])
         self.assertEqual(self.client.get(report.json()["download_url"], headers=user).status_code, 200)
         self.assertEqual(self.client.get("/api/catalog/products", headers=user).status_code, 200)
         self.assertEqual(self.client.get("/api/clients", headers=user).status_code, 200)

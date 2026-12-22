@@ -12,19 +12,24 @@ import { PackingWorkbench } from '../components/PackingWorkbench'
 import { DHL_PANEL_ID, DhlShippingPanel, type DhlRateStatus } from '../components/DhlShippingPanel'
 import { ReviewProductsTable } from '../components/ReviewProductsTable'
 import { AutoTextarea } from '../components/AutoTextarea'
-import { DEFAULT_ALLOWANCE_CM, PackingObjectives } from '../components/PackingObjectives'
+import { PackingObjectives } from '../components/PackingObjectives'
 import { TscaDialog } from '../components/TscaDialog'
 import { PackingListEditor } from '../components/PackingListEditor'
 import { PAYMENT_TERMS, termsOptions } from '../paymentTerms'
 import { fieldId, makeDraft, reviewPayload, serverIssues, validateReview, type DraftItem, type ReviewIssue } from '../review'
-import type { AnalysisReport, BoxType, OrderDetailData, OrderItem, PackingObjective, PackingResult, Product } from '../types'
+import type { AnalysisReport, BoxType, LayoutBox, ManualBoxContents, OrderDetailData, OrderItem, PackingObjective, PackingResult, Product } from '../types'
 import { DateInput } from '../components/ui/date-input'
+import { useCurrentUser } from '../auth'
+import { PriorityBadge, PrioritySelect } from '../components/Priority'
+import { formatDate } from '../dates'
+import { PACKED_STATUSES } from '../workflow'
+import type { OrderPriority } from '../types'
 
 interface DetailProps {
   order: OrderDetailData
   onBack: () => void
   onRefresh: () => Promise<void>
-  onSaved: (slack?: AnalysisReport['slack_notification']) => Promise<void>
+  onSaved: (report: AnalysisReport) => Promise<void>
   notify: (message: string, error?: boolean) => void
 }
 
@@ -58,6 +63,18 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
   const [remoteIssues, setRemoteIssues] = useState<ReviewIssue[]>([])
   const [reviewMessage, setReviewMessage] = useState('')
   const summaryRef = useRef<HTMLDivElement>(null)
+  const { is_admin: isAdmin } = useCurrentUser()
+  const [savingPriority, setSavingPriority] = useState(false)
+  const changePriority = async (priority: OrderPriority) => {
+    setSavingPriority(true)
+    try {
+      await api.setOrderPriority(order.id, priority)
+      await onRefresh()
+      notify(`Order ${order.order_number} set to ${priority} priority.`)
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'The priority could not be changed.', true)
+    } finally { setSavingPriority(false) }
+  }
   useEffect(() => {
     setDraft(makeDraft(order)); setMatchedItems(order.items); setEditing(!order.plan); setBoxIndex(0)
     setAttempted(false); setRemoteIssues([]); setReviewMessage(''); setPreview(null); setUndo(null); setExportOpen(false); setHighlightedProduct('')
@@ -194,31 +211,50 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
     } finally { setBusy(false); setOperation('') }
   }
 
-  const changeAllowance = async (allowanceCm: number) => {
-    setBusy(true); setOperation('Recalculating the packing plan with the new wall clearance…')
+  // Contents of every box edited by hand: the server checks weight, capacity and the 3D fit.
+  const saveBoxContents = async (boxes: ManualBoxContents[]): Promise<string | null> => {
+    setBusy(true); setOperation('Packing the boxes with the edited contents…')
     try {
-      await api.analyzeOrder(order.id, undefined, allowanceCm)
+      const saved = await api.setBoxContents(order.id, boxes)
       await onRefresh()
-      setBoxIndex(0)
-      notify(`Packing plan recalculated with ${allowanceCm} cm wall clearance.`)
+      setBoxIndex(index => Math.min(index, Math.max(0, saved.boxes.length - 1)))
+      notify('Box contents saved; every box was checked for weight, capacity and fit.')
+      return null
     } catch (error) {
-      notify(error instanceof Error ? error.message : 'The packing plan could not be recalculated.', true)
+      const message = error instanceof Error ? error.message : 'The box contents could not be saved.'
+      notify(message, true)
+      return message
+    } finally { setBusy(false); setOperation('') }
+  }
+
+  const saveLayout = async (boxes: LayoutBox[]): Promise<string | null> => {
+    setBusy(true); setOperation('Checking and saving the units placed by hand…')
+    try {
+      const saved = await api.setBoxLayout(order.id, boxes)
+      await onRefresh()
+      setBoxIndex(index => Math.min(index, Math.max(0, saved.boxes.length - 1)))
+      notify('Layout saved; every unit was checked for fit, support, weight and capacity.')
+      return null
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The layout could not be saved.'
+      notify(message, true)
+      return message
     } finally { setBusy(false); setOperation('') }
   }
 
   const saveAndFinish = async () => {
     setBusy(true)
     setSavingPlan(true); setOperation('Saving the packing plan and PDF…')
-    let slack: AnalysisReport['slack_notification']
+    let report: AnalysisReport
     try {
-      slack = (await api.savePackingPlan(order.id)).slack_notification
+      report = await api.savePackingPlan(order.id)
     } catch (error) {
       notify(error instanceof Error ? error.message : 'The packing plan could not be saved.', true)
       setBusy(false); setSavingPlan(false); setOperation('')
       return
     }
     setBusy(false); setSavingPlan(false); setOperation('')
-    await onSaved(slack)
+    await onSaved(report)
   }
 
   const exportExcel = async () => {
@@ -313,7 +349,14 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
       {preview && <RecommendationPreview preview={preview} currency={order.currency} busy={busy} error={previewError} onClose={() => setPreview(null)} onApply={applyPreview} />}
       <header className="detail-header">
         <button className="back-button" onClick={onBack}><ArrowLeft size={18} /> Orders</button>
-        <div className="detail-title"><span className="eyebrow">PACKING PLAN / {order.order_number}</span><h1>{order.client}</h1></div>
+        <div className="detail-title"><span className="eyebrow">PACKING PLAN / {order.order_number}</span><h1>{order.client}</h1>
+          <div className="priority-row">
+            {isAdmin
+              ? <PrioritySelect value={order.priority} disabled={savingPriority} label={`Priority of order ${order.order_number}`} onChange={changePriority} />
+              : <PriorityBadge priority={order.priority} />}
+            {order.priority_set_by && <small>Set by {order.priority_set_by}{order.priority_set_at ? ` · ${formatDate(order.priority_set_at)}` : ''}</small>}
+          </div>
+        </div>
         <div className="detail-actions">
           {order.plan && <Button className="button button--ghost" disabled={busy} onClick={toggleEditing}><Pencil size={16} /> {editing ? 'Cancel editing' : 'Edit details'}</Button>}
           {order.plan && <div className="export-menu" ref={exportMenuRef}>
@@ -326,10 +369,15 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
               <button type="button" role="menuitem" disabled={!tscaDestination.eligible} title={tscaDestination.eligible ? undefined : 'Only for shipments to the United States'} onClick={() => { setExportOpen(false); setTscaOpen(true) }}><span>TSCA certification</span><small>{tscaDestination.eligible ? 'US customs declaration (PDF)' : `Only for US shipments${tscaDestination.name ? ` · this order ships to ${tscaDestination.name}` : ''}`}</small></button>
             </div>}
           </div>}
-          {order.plan && !editing && <Button className="button button--accent" disabled={busy || result?.status !== 'complete'} onClick={saveAndFinish}>{savingPlan ? <LoaderCircle className="spin" size={17} /> : <Save size={17} />}{savingPlan ? 'Saving…' : 'Save & Finish'}</Button>}
+          {order.plan && !editing && <Button className="button button--accent" disabled={busy || result?.status !== 'complete'} onClick={saveAndFinish}>{savingPlan ? <LoaderCircle className="spin" size={17} /> : <Save size={17} />}{savingPlan ? 'Saving…' : order.was_saved ? 'Save & Update' : 'Save & Finish'}</Button>}
         </div>
       </header>
 
+      {order.priority === 'high' && !PACKED_STATUSES.has(order.status) && <p className="priority-banner" role="note"><PriorityBadge priority="high" /> Pack this order first.</p>}
+      {isAdmin && order.priority_suggestion === 'high' && <p className="priority-banner priority-banner--suggestion" role="note">
+        Requested for {formatDate(order.requested_date ?? '')}: this order may need High priority.
+        <Button className="button button--ghost" disabled={savingPriority} onClick={() => changePriority('high')}>Set High</Button>
+      </p>}
       {busy && <p role="status" className="operation-status">{operation || 'Completing your request…'}</p>}
       {order.extraction_warnings?.length ? <div className="form-error" role="alert">{order.extraction_warnings.join(' ')}</div> : null}
       {order.client_requirements && <ClientRequirementsNote note={order.client_requirements} />}
@@ -408,7 +456,7 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
           </div>
           {/* Both panels stay mounted: the DHL panel feeds the DHL RATE figure above. */}
           <div role="tabpanel" id="plan-panel-packing" aria-labelledby="plan-tab-packing" hidden={planTab !== 'packing'}>
-          {result.options?.length ? <PackingObjectives options={result.options} busy={busy} pending={pendingObjective} onSelect={changeObjective} allowanceCm={result.settings?.allowance_cm ?? DEFAULT_ALLOWANCE_CM} onAllowanceChange={changeAllowance} boxTypes={boxTypes} manualBox={result.manual_box ?? null} customBoxes={Boolean(result.box_choice)} onBoxChange={changeBox} /> : null}
+          {result.options?.length ? <PackingObjectives options={result.options} busy={busy} pending={pendingObjective} onSelect={changeObjective} boxTypes={boxTypes} manualBox={result.manual_box ?? null} customBoxes={Boolean(result.box_choice || result.manual_contents || result.manual_layout)} onBoxChange={changeBox} /> : null}
           <PackingWorkbench
             result={result}
             planKey={order.plan?.id ?? 0}
@@ -418,6 +466,9 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
             onHighlight={setHighlightedProduct}
             boxTypes={boxTypes}
             onBoxTypeChange={changeBoxType}
+            onContentsSave={saveBoxContents}
+            onLayoutSave={saveLayout}
+            onLayoutMove={(boxes, from, index, to) => api.moveLayoutUnit(order.id, boxes, from, index, to)}
             busy={busy}
             boxAction={sequence => result.status === 'complete' && <Button className="button button--ghost box-label-button" disabled={busy} onClick={() => exportShippingDoc('labels', sequence)}><Tag size={16} /> Print label for box {sequence}</Button>}
           />

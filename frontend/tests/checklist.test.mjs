@@ -173,3 +173,25 @@ test('pickup e-mail attachments follow the server limits', () => {
   assert.equal(model.formatBytes(2048), '2 KB')
   assert.equal(model.formatBytes(3 * 1024 * 1024), '3.0 MB')
 })
+
+test('picked-up packages fill their own column, most recent first', () => {
+  const earlier = new Date(now.getTime() - 26 * 3600 * 1000).toISOString()
+  const packages = [
+    ...fixtures(),
+    packageFromApi(row({ id: 50, carrier: 'TNT', status: 'picked_up', picked_up_at: earlier, po: 'PO-OLD' }, -1)),
+  ]
+  const kanban = selectKanban(packages, EMPTY_FILTERS, today)
+  assert.deepEqual(kanban.retirados.map(p => p.po), ['PO-1', 'PO-OLD'])
+  // They never show in To pack / Packed, and filters apply to them too.
+  assert.ok([...kanban.porEmpacar, ...kanban.empacados].every(p => p.status !== 'retirado'))
+  assert.deepEqual(selectKanban(packages, { ...EMPTY_FILTERS, carriers: ['TNT'] }, today).retirados.map(p => p.po), ['PO-OLD'])
+})
+
+test('pickup time reads relative to today', () => {
+  const at = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 14, 5)
+  assert.match(model.pickedUpLabel(at.toISOString(), today), /^Today, 2:05\sPM$/)
+  const yesterday = new Date(at.getTime() - 24 * 3600 * 1000)
+  assert.match(model.pickedUpLabel(yesterday.toISOString(), today), /^Yesterday, /)
+  assert.equal(model.pickedUpLabel(null, today), 'Picked up')
+})
+

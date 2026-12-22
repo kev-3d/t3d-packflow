@@ -12,7 +12,7 @@ from difflib import SequenceMatcher
 from io import BytesIO
 from contextlib import asynccontextmanager
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
@@ -41,13 +41,14 @@ from .extraction import (
 )
 from .packing import DEFAULT_OBJECTIVE as DEFAULT_PACKING_OBJECTIVE
 from .packing import OBJECTIVES as PACKING_OBJECTIVES
-from .packing import PackingSettings, fill_existing_plan, pack_in_chosen_boxes, pack_order
+from .packing import (REFERENCE_CAPACITY_COLUMNS, ManualContentsError, PackingSettings, fill_existing_plan, pack_in_chosen_boxes,
+                      move_unit_in_layout, pack_manual_contents, pack_manual_layout, pack_order)
 from .product_images import MAX_UPLOAD_BYTES as MAX_IMAGE_UPLOAD_BYTES
 from .product_images import ProductImageError, store_product_image
 from .requirements_routes import requirements_note_for, router as requirements_router
 from .checklist_routes import router as checklist_router
 from .packing_list_routes import router as packing_list_router
-from .shipments_routes import ensure_order_shipment, router as shipments_router
+from .shipments_routes import SHIPPING_STATUSES, ensure_order_shipment, sync_order_status, router as shipments_router
 from .labels import render_box_labels_pdf
 from .reports import render_analysis_pdf
 from .shipping_docs import DEFAULT_EXPORTER, build_shipment, format_date, render_packing_list_pdf
@@ -56,7 +57,10 @@ from .naming import normalize_product_name
 from .auth import User, bootstrap_admins, configuration_problems, current_user, require_admin
 from .auth_routes import router as auth_router
 from .env import PROJECT_ENV, PROJECT_ENV_LOCAL, load_env
-from .slack_notify import notify_plan_ready
+from .order_changes import diff as diff_order_changes, snapshot as order_snapshot
+from . import digests, slack_events, slack_outbox
+from . import priority as order_priority
+from .slack_routes import router as slack_router
 
 logger = logging.getLogger("packflow")
 
@@ -113,6 +117,11 @@ class BoxPayload(BaseModel):
     reference_250ml: int | None = Field(default=None, ge=0)
 
 
+class BoxSettingsPayload(BaseModel):
+    # Weight limit of every box, whatever its own maximum allows; None = no general limit.
+    max_parcel_kg: float | None = Field(gt=0, le=1000)
+
+
 class OrderItemPayload(BaseModel):
     sku_raw: str = ""
     # EAN read from the document; used only to link the line to a catalog product (not stored).
@@ -132,6 +141,33 @@ class SuggestedItemPayload(BaseModel):
     source_item_id: int
     quantity: int = Field(gt=0, le=100)
     expected_plan_id: int | None = Field(default=None, gt=0)
+
+
+class ManualBoxPayload(BaseModel):
+    # None: the smallest box type that holds these contents.
+    box_type_id: int | None = None
+    # Product id (as text, the plan's "sku") -> units in this carton.
+    items: dict[str, int] = Field(default_factory=dict)
+
+
+class ManualContentsPayload(BaseModel):
+    boxes: list[ManualBoxPayload] = Field(min_length=1, max_length=200)
+
+
+class LayoutPlacementPayload(BaseModel):
+    sku: str
+    # Corner nearest the carton origin and the unit's dimensions as placed (cm).
+    position: tuple[float, float, float]
+    dimensions: tuple[float, float, float]
+
+
+class LayoutBoxPayload(BaseModel):
+    box_type_id: int
+    placements: list[LayoutPlacementPayload] = Field(default_factory=list, max_length=2000)
+
+
+class ManualLayoutPayload(BaseModel):
+    boxes: list[LayoutBoxPayload] = Field(min_length=1, max_length=200)
 
 
 class EmailOrderPayload(BaseModel):
@@ -459,9 +495,9 @@ def _packing_zone(db: Database, order_id: int) -> int | None:
 
 
 def _packing_settings(db: Database) -> PackingSettings:
-    """Packing rules from ``app_settings`` (packing_allowance_cm, packing_gap_cm,
-    packing_use_capacities, packing_allow_on_side, packing_max_parcel_kg); the defaults
-    follow the DHL calculator reference app."""
+    """Packing rules from ``app_settings`` (packing_gap_cm, packing_use_capacities,
+    packing_allow_on_side, packing_max_parcel_kg, packing_manual_min_support_pct). The wall clearance is always 0 cm:
+    products may touch the carton walls."""
     stored = {row["key"]: row["value"] for row in db.execute(
         "SELECT key, value FROM app_settings WHERE key LIKE 'packing_%'")}
     defaults = PackingSettings()
@@ -476,23 +512,21 @@ def _packing_settings(db: Database) -> PackingSettings:
         return str(stored.get(key, "1")).strip().lower() not in {"0", "false", "no", "off"}
 
     return PackingSettings(
-        allowance_cm=number("packing_allowance_cm", defaults.allowance_cm),
+        allowance_cm=WALL_CLEARANCE_CM,
         gap_cm=number("packing_gap_cm", defaults.gap_cm),
         use_capacities=flag("packing_use_capacities"),
         allow_on_side=flag("packing_allow_on_side"),
         # 0 turns the global limit off, leaving only each carton's own maximum.
         max_parcel_kg=number("packing_max_parcel_kg", defaults.max_parcel_kg) or None,
+        # Share of a hand-placed unit's base that must rest on the units below (25-100 %).
+        manual_min_support=min(1.0, max(0.25, number("packing_manual_min_support_pct",
+                                                     defaults.manual_min_support * 100) / 100)),
     )
 
 
-MAX_ALLOWANCE_CM = 5.0
-
-
-def _current_allowance(db: Database, order_id: int) -> float | None:
-    """Wall clearance the order's latest plan was calculated with, if any."""
-    plan = latest_plan(db, order_id)
-    value = (((plan or {}).get("result") or {}).get("settings") or {}).get("allowance_cm")
-    return float(value) if isinstance(value, (int, float)) and 0 <= value <= MAX_ALLOWANCE_CM else None
+# Space between the products and the carton walls: none, by rule. Plans calculated
+# earlier with another value are recalculated at 0 cm.
+WALL_CLEARANCE_CM = 0.0
 
 
 def _current_objective(db: Database, order_id: int) -> str:
@@ -516,6 +550,32 @@ def _current_box_choice(db: Database, order_id: int) -> list[int] | None:
     return [int(box_id) for box_id in box_types] if isinstance(box_types, list) and box_types else None
 
 
+def _current_manual_contents(db: Database, order_id: int) -> list[dict[str, Any]] | None:
+    """Box contents edited by hand for the order's latest plan, if any."""
+    plan = latest_plan(db, order_id)
+    manual = ((plan or {}).get("result") or {}).get("manual_contents")
+    return manual if isinstance(manual, list) and manual else None
+
+
+def _current_layout(db: Database, order_id: int) -> list[dict[str, Any]] | None:
+    """Where every unit is in the order's latest plan, carton by carton."""
+    plan = latest_plan(db, order_id)
+    boxes = ((plan or {}).get("result") or {}).get("boxes")
+    if not isinstance(boxes, list):
+        return None
+    return [{"box_type_id": box.get("box_type_id"),
+             "placements": [{"sku": p["sku"], "position": p["position"], "dimensions": p["dimensions"]}
+                            for p in box.get("placements") or []]}
+            for box in boxes]
+
+
+def _current_manual_layout(db: Database, order_id: int) -> list[dict[str, Any]] | None:
+    """Units placed by hand in the order's latest plan, if any."""
+    plan = latest_plan(db, order_id)
+    layout = ((plan or {}).get("result") or {}).get("manual_layout")
+    return layout if isinstance(layout, list) and layout else None
+
+
 def _box_choice_note(choice: dict[str, Any]) -> str:
     parts = ["The order was repacked in the boxes chosen for each carton."]
     if choice["removed"]:
@@ -532,21 +592,30 @@ def _box_choice_note(choice: dict[str, Any]) -> str:
 
 def _run_plan(db: Database, order_id: int, objective: str | None = None,
               repack_additions: bool = True, allowance_cm: float | None = None,
-              box_type_id: int | None = None, box_types: list[int] | None = None) -> dict[str, Any]:
-    """``allowance_cm``: wall clearance per side; omitted, the order keeps the one of its
-    latest plan, and a first plan uses the packing_allowance_cm setting (0 cm by default).
+              box_type_id: int | None = None, box_types: list[int] | None = None,
+              manual_contents: list[dict[str, Any]] | None = None,
+              manual_layout: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """``allowance_cm``: only 0 is accepted; the wall clearance is fixed at 0 cm.
 
-    ``box_type_id``: pack the whole order in that box type only (the user's own choice). An
-    explicit ``objective`` goes back to the recommended plans; with neither, the order keeps
+    ``box_type_id``: pack the whole order in that box type only (the user's own choice).
+    ``manual_contents``: the exact contents of every carton, edited by hand.
+    ``manual_layout``: the exact position of every unit, placed by hand. An explicit
+    ``objective`` goes back to the recommended plans; with none of these, the order keeps
     the choice of its latest plan."""
-    if box_types is None and box_type_id is None and objective is None:
+    if allowance_cm not in (None, WALL_CLEARANCE_CM):
+        raise HTTPException(422, f"The wall clearance is fixed at {WALL_CLEARANCE_CM:g} cm.")
+    layout_requested, manual_requested = manual_layout is not None, manual_contents is not None
+    keep_latest = manual_contents is None and manual_layout is None and box_types is None and box_type_id is None and objective is None
+    if keep_latest:
+        manual_layout = _current_manual_layout(db, order_id)
+    if keep_latest and manual_layout is None:
+        manual_contents = _current_manual_contents(db, order_id)
+    if manual_contents is not None or manual_layout is not None:
+        box_types = box_type_id = None
+    if keep_latest and manual_contents is None and manual_layout is None:
         box_types = _current_box_choice(db, order_id)
-    if box_types is None and box_type_id is None and objective is None:
-        box_type_id = _current_manual_box(db, order_id)
-    if allowance_cm is None:
-        allowance_cm = _current_allowance(db, order_id)
-    elif not 0 <= allowance_cm <= MAX_ALLOWANCE_CM:
-        raise HTTPException(422, f"The wall clearance must be between 0 and {MAX_ALLOWANCE_CM:g} cm.")
+        if box_types is None:
+            box_type_id = _current_manual_box(db, order_id)
     objective = objective or _current_objective(db, order_id)
     if objective not in PACKING_OBJECTIVES:
         raise HTTPException(422, f"Unknown packing objective {objective!r}.")
@@ -579,8 +648,6 @@ def _run_plan(db: Database, order_id: int, objective: str | None = None,
     primary_items = [item for item in items if not item["is_suggested"]]
     additions = [item for item in items if item["is_suggested"]]
     zone, settings = _packing_zone(db, order_id), _packing_settings(db)
-    if allowance_cm is not None:
-        settings = dataclasses.replace(settings, allowance_cm=float(allowance_cm))
     result = pack_order(primary_items, boxes, objective, zone, settings)
     pack_boxes = boxes
     if box_type_id is not None:
@@ -609,6 +676,37 @@ def _run_plan(db: Database, order_id: int, objective: str | None = None,
         result["options"] = [{**option, "selected": False} for option in recommended["options"]]
         result["suggestions"].insert(0, {"type": "info", "title": "Boxes chosen by hand",
                                          "detail": _box_choice_note(result["box_choice"])})
+    hand_made = None
+    if manual_layout is not None:
+        hand_made = (lambda: pack_manual_layout(items, boxes, manual_layout, objective, zone, settings),
+                     layout_requested, "Units placed by hand",
+                     "Every unit is where it was placed by hand, checked for overlaps, support, weight and capacity.")
+    elif manual_contents is not None:
+        previous = _current_layout(db, order_id)
+        hand_made = (lambda: pack_manual_contents(items, boxes, manual_contents, objective, zone, settings, previous),
+                     manual_requested, "Box contents edited by hand",
+                     "Every box holds exactly the products chosen by hand, checked for weight, capacity and fit.")
+    if hand_made is not None:
+        build, requested, title, detail = hand_made
+        recommended = result
+        try:
+            # Every unit of the order, added products included, is in the edited boxes.
+            result = build()
+        except ManualContentsError as exc:
+            if requested:
+                raise HTTPException(422, " ".join(exc.problems)) from exc
+            # The order changed since the boxes were edited: back to the recommended plan.
+            result = recommended
+            result["suggestions"].insert(0, {
+                "type": "info", "title": "Boxes edited by hand no longer apply",
+                "detail": "The order changed since its boxes were edited by hand, so the recommended plan is shown. "
+                          f"{' '.join(exc.problems)}"})
+        else:
+            result["options"] = [{**option, "selected": False} for option in recommended["options"]]
+            result["suggestions"].insert(0, {
+                "type": "info", "title": title,
+                "detail": f"{detail} Pick a packing goal to go back to the recommended boxes."})
+            additions = []
     if additions:
         if result["status"] != "complete":
             raise HTTPException(422, "The original order does not fit. Review the additional products.")
@@ -658,6 +756,9 @@ def _run_plan(db: Database, order_id: int, objective: str | None = None,
         "UPDATE orders SET status = ?, updated_at = ? WHERE id = ?",
         ("packed" if result["status"] == "complete" else "attention", now_iso(), order_id),
     )
+    if result["status"] == "complete":
+        # A re-plan of an order already on the Checklist keeps the status of its package.
+        sync_order_status(db, order_id)
     return result
 
 
@@ -677,7 +778,7 @@ def _ensure_demo_plans() -> None:
 async def lifespan(_: FastAPI):
     # Local uvicorn runs; Compose already injects these. .env.local wins over .env.
     for env_file in (PROJECT_ENV_LOCAL, PROJECT_ENV):
-        load_env(env_file, prefix=("SLACK_", "SMTP_", "EMAIL_", "CLERK_", "VITE_CLERK_", "AUTH_"))
+        load_env(env_file, prefix=("SLACK_", "SMTP_", "EMAIL_", "CLERK_", "VITE_CLERK_", "AUTH_", "PACKFLOW_APP_URL", "PACKFLOW_TIMEZONE", "DIGESTS_"))
     if problems := configuration_problems():
         logger.warning("Sign-in is disabled (every API call answers 503): %s. Set them in %s or the environment.",
                        "; ".join(problems), PROJECT_ENV)
@@ -685,6 +786,9 @@ async def lifespan(_: FastAPI):
     bootstrap_admins()
     _ensure_demo_plans()
     fuel_refresh = asyncio.create_task(_refresh_dhl_fuel_daily()) if os.getenv("DHL_FUEL_AUTO_REFRESH", "1") != "0" else None
+    slack_outbox.start_retry_loop()  # resend Slack messages that failed
+    if os.getenv("DIGESTS_ENABLED", "1") != "0":
+        digests.start_loop()  # daily / weekly / monthly Slack summaries
     yield
     if fuel_refresh:
         fuel_refresh.cancel()
@@ -718,6 +822,7 @@ app.add_middleware(
 app.include_router(requirements_router)
 app.include_router(shipments_router)
 app.include_router(checklist_router)
+app.include_router(slack_router)
 app.include_router(packing_list_router)
 app.include_router(auth_router)
 
@@ -728,7 +833,7 @@ def health() -> dict[str, str]:
 
 
 def _order_summary_rows(db: Database) -> list[dict[str, Any]]:
-    return rows_to_dicts(
+    return [order_priority.with_suggestion(order) for order in rows_to_dicts(
         db.execute(
             """
             SELECT
@@ -748,7 +853,7 @@ def _order_summary_rows(db: Database) -> list[dict[str, Any]]:
             ORDER BY o.order_date DESC NULLS LAST, o.id DESC
             """
         ).fetchall()
-    )
+    )]
 
 
 @app.get("/api/dashboard")
@@ -759,12 +864,17 @@ def dashboard() -> dict[str, Any]:
         return {
             "kpis": {
                 "orders": len(orders),
-                "ready": sum(order["status"] == "packed" for order in orders),
+                # Plan calculated, including orders already moving through the Checklist.
+                "ready": sum(order["status"] in ("packed", *SHIPPING_STATUSES) for order in orders),
                 "boxes": sum(order["box_count"] or 0 for order in orders),
                 "average_utilization": round(
                     sum(order["average_utilization"] for order in completed) / len(completed), 1
                 ) if completed else 0,
                 "total_weight_kg": round(sum(order["total_weight_kg"] or 0 for order in orders), 1),
+                # High-priority orders still to pack (not boxed or shipped yet).
+                "high_priority_pending": sum(
+                    order["priority"] == "high" and order["status"] not in order_priority.DONE_STATUSES for order in orders
+                ),
             },
             "orders": orders,
             "utilization_series": [
@@ -813,6 +923,24 @@ def delete_order(order_id: int) -> dict[str, Any]:
     return {"deleted_order_id": order_id, "order_number": row["order_number"], "removed_shipments": len(removed)}
 
 
+class PriorityPayload(BaseModel):
+    priority: Literal["low", "medium", "high"]
+
+
+@app.put("/api/orders/{order_id}/priority")
+def set_order_priority(order_id: int, payload: PriorityPayload, user: User = Depends(require_admin)) -> dict[str, Any]:
+    """Admins set the packing priority; who and when are kept so a wrong priority can be traced."""
+    label = (user.full_name or "").strip() or user.email
+    with connect() as db:
+        updated = db.execute(
+            "UPDATE orders SET priority = ?, priority_set_by = ?, priority_set_at = ? WHERE id = ? RETURNING id",
+            (payload.priority, label, now_iso(), order_id),
+        ).fetchone()
+    if updated is None:
+        raise HTTPException(404, "Order not found.")
+    return get_order(order_id)
+
+
 @app.get("/api/orders/{order_id}")
 def get_order(order_id: int) -> dict[str, Any]:
     with connect() as db:
@@ -835,8 +963,14 @@ def get_order(order_id: int) -> dict[str, Any]:
         )
         order["source_available"] = bool(db.execute("SELECT 1 FROM source_documents WHERE order_id = ?", (order_id,)).fetchone())
         order["plan"] = latest_plan(db, order_id)
+        if order["plan"]:
+            # Save & Finish stores the plan's PDF report; without it the plan is not saved yet.
+            saved = db.execute("SELECT created_at FROM analysis_reports WHERE plan_id = ?", (order["plan"]["id"],)).fetchone()
+            order["plan"]["saved_at"] = saved["created_at"] if saved else None
+        # True once any plan of this order was saved: from then on the button reads Save & Update.
+        order["was_saved"] = bool(db.execute("SELECT 1 FROM analysis_reports WHERE order_id = ? LIMIT 1", (order_id,)).fetchone())
         order["client_requirements"] = requirements_note_for(db, order["client"])
-        return order
+        return order_priority.with_suggestion(order)
 
 
 @app.post("/api/orders/upload", status_code=201)
@@ -1071,7 +1205,7 @@ def analyze_order(order_id: int, objective: str | None = None,
                   box_types: str | None = None) -> dict[str, Any]:
     """Calculate the packing plan. ``objective``: fewest_boxes, lowest_dhl_cost or
     smallest_volume (back to the recommended boxes); ``box_type_id``: pack in that box type
-    only; ``allowance_cm``: wall clearance per side (0-5 cm). Omitted, the order keeps the
+    only; ``allowance_cm``: wall clearance, fixed at 0 cm (any other value is rejected). Omitted, the order keeps the
     values of its latest plan."""
     with connect() as db:
         if not db.execute("SELECT 1 FROM orders WHERE id = ?", (order_id,)).fetchone():
@@ -1086,6 +1220,62 @@ def analyze_order(order_id: int, objective: str | None = None,
             if not chosen:
                 raise HTTPException(422, "Choose at least one box.")
         return _run_plan(db, order_id, objective, allowance_cm=allowance_cm, box_type_id=box_type_id, box_types=chosen)
+
+
+@app.put("/api/orders/{order_id}/plan/boxes")
+def set_box_contents(order_id: int, payload: ManualContentsPayload) -> dict[str, Any]:
+    """Pack the order with the contents of every carton chosen by hand. Every unit of the
+    order must be in one box, and every box must hold its contents (weight, reference
+    capacity and a real 3D layout); otherwise 422 with the reasons and nothing changes."""
+    with connect() as db:
+        if not db.execute("SELECT 1 FROM orders WHERE id = ?", (order_id,)).fetchone():
+            raise HTTPException(404, "Order not found.")
+        if any(quantity < 0 for box in payload.boxes for quantity in box.items.values()):
+            raise HTTPException(422, "Quantities cannot be negative.")
+        manual = [{"box_type_id": box.box_type_id, "items": box.items} for box in payload.boxes]
+        return _run_plan(db, order_id, manual_contents=manual)
+
+
+@app.put("/api/orders/{order_id}/plan/layout")
+def set_box_layout(order_id: int, payload: ManualLayoutPayload) -> dict[str, Any]:
+    """Save the position of every unit, placed by hand. Every unit of the order must be
+    placed, inside its carton, without overlaps, fully supported, not on a fragile unit,
+    in an allowed orientation and within weight and capacity; otherwise 422 with the
+    reasons and nothing changes."""
+    with connect() as db:
+        if not db.execute("SELECT 1 FROM orders WHERE id = ?", (order_id,)).fetchone():
+            raise HTTPException(404, "Order not found.")
+        layout = [{"box_type_id": box.box_type_id,
+                   "placements": [{"sku": p.sku, "position": list(p.position), "dimensions": list(p.dimensions)}
+                                  for p in box.placements]}
+                  for box in payload.boxes]
+        return _run_plan(db, order_id, manual_layout=layout)
+
+
+class MoveUnitPayload(ManualLayoutPayload):
+    from_box: int = Field(ge=0)
+    index: int = Field(ge=0)
+    # None: a new box of the smallest type that holds the unit.
+    to_box: int | None = Field(default=None, ge=0)
+
+
+@app.post("/api/orders/{order_id}/plan/layout/move")
+def move_layout_unit(order_id: int, payload: MoveUnitPayload) -> dict[str, Any]:
+    """Find a place for one unit in another box of a layout being edited. Nothing is
+    saved: the editor applies the answer to its draft. 422 when the unit does not fit."""
+    with connect() as db:
+        if not db.execute("SELECT 1 FROM orders WHERE id = ?", (order_id,)).fetchone():
+            raise HTTPException(404, "Order not found.")
+        boxes = rows_to_dicts(db.execute("SELECT * FROM box_types WHERE active = 1").fetchall())
+        layout = [{"box_type_id": box.box_type_id,
+                   "placements": [{"sku": p.sku, "position": list(p.position), "dimensions": list(p.dimensions)}
+                                  for p in box.placements]}
+                  for box in payload.boxes]
+        try:
+            return move_unit_in_layout(_packing_rows(db, order_id), boxes, layout, payload.from_box,
+                                       payload.index, payload.to_box, _packing_settings(db))
+        except ManualContentsError as exc:
+            raise HTTPException(422, " ".join(exc.problems)) from exc
 
 
 @app.get("/api/orders/{order_id}/source.pdf")
@@ -1242,17 +1432,36 @@ def _save_analysis_report(order_id: int) -> dict[str, Any]:
         row = db.execute("SELECT id, filename, created_at FROM analysis_reports WHERE plan_id = ?", (plan_id,)).fetchone()
         if row is None:
             content = render_analysis_pdf(order)
-            db.execute("INSERT INTO analysis_reports (order_id, plan_id, filename, pdf_content, created_at) VALUES (?, ?, ?, ?, ?) "
-                       "ON CONFLICT (plan_id) DO NOTHING",
-                       (order_id, plan_id, filename, content, now_iso()))
+            db.execute("INSERT INTO analysis_reports (order_id, plan_id, filename, pdf_content, created_at, snapshot_json) "
+                       "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (plan_id) DO NOTHING",
+                       (order_id, plan_id, filename, content, now_iso(), json.dumps(order_snapshot(order))))
             row = db.execute("SELECT id, filename, created_at FROM analysis_reports WHERE plan_id = ?", (plan_id,)).fetchone()
     return {**dict(row), "order_id": order_id, "plan_id": plan_id,
             "download_url": f"/api/orders/{order_id}/reports/{row['id']}/pdf"}
 
 
+def _previous_save(order_id: int) -> tuple[bool, dict[str, Any] | None]:
+    """(was the order saved before, what it looked like at its latest save, if that was recorded)."""
+    with connect() as db:
+        row = db.execute("SELECT snapshot_json FROM analysis_reports WHERE order_id = ? ORDER BY id DESC LIMIT 1",
+                         (order_id,)).fetchone()
+    if row is None:
+        return False, None
+    try:
+        return True, json.loads(row["snapshot_json"]) if row["snapshot_json"] else None
+    except ValueError:
+        return True, None
+
+
 @app.post("/api/orders/{order_id}/reports", status_code=201)
 def save_analysis_report(order_id: int, user: User | None = Depends(current_user)) -> dict[str, Any]:
-    """Save & Finish: store the final PDF, add the order to the Export list and tell the packing team on Slack."""
+    """Save & Finish (new order) / Save & Update (order saved before): store the final PDF, add the
+    order to the Export list and tell the packing team on Slack.
+
+    ``save_kind`` is "new" for the first save, "update" when a saved order changed (Slack says what
+    changed) and "unchanged" when the current plan was already saved (nothing is sent to Slack)."""
+    plan_saved = (get_order(order_id).get("plan") or {}).get("saved_at")
+    was_saved, previous = _previous_save(order_id)
     report = _save_analysis_report(order_id)
     shipment_id = None
     try:
@@ -1260,7 +1469,16 @@ def save_analysis_report(order_id: int, user: User | None = Depends(current_user
             shipment_id = ensure_order_shipment(db, order_id, user.email if isinstance(user, User) else "")
     except Exception:  # The plan is already saved; a failed Export row must not undo Save & Finish.
         logger.exception("Could not add order %s to the Export list", order_id)
-    return {**report, "shipment_id": shipment_id, "slack_notification": notify_plan_ready(get_order(order_id))}
+    order = get_order(order_id)
+    if plan_saved:
+        kind, changes, slack = "unchanged", [], "skipped"
+    elif was_saved:
+        kind = "update"
+        changes = diff_order_changes(previous, order_snapshot(order)) if previous else []
+        slack = slack_events.order_saved(order, changes, previous is not None, slack_events.actor_name(user))
+    else:
+        kind, changes, slack = "new", [], slack_events.order_saved(order, actor=slack_events.actor_name(user))
+    return {**report, "shipment_id": shipment_id, "save_kind": kind, "changes": changes, "slack_notification": slack}
 
 
 @app.get("/api/orders/{order_id}/reports")
@@ -1776,6 +1994,23 @@ def list_boxes() -> list[dict[str, Any]]:
         return rows_to_dicts(db.execute("SELECT * FROM box_types ORDER BY code").fetchall())
 
 
+@app.get("/api/catalog/box-settings")
+def get_box_settings() -> dict[str, Any]:
+    with connect() as db:
+        return {"max_parcel_kg": _packing_settings(db).max_parcel_kg}
+
+
+@app.put("/api/catalog/box-settings", dependencies=[Depends(require_admin)])
+def update_box_settings(payload: BoxSettingsPayload) -> dict[str, Any]:
+    """Weight limit shared by every box: a box holds the lower of this and its own maximum.
+    Saved plans keep the limit they were calculated with until they are recalculated."""
+    with connect() as db:
+        # 0 is how ``_packing_settings`` reads "no general limit".
+        db.execute("INSERT INTO app_settings (key, value) VALUES ('packing_max_parcel_kg', ?) "
+                   "ON CONFLICT (key) DO UPDATE SET value = excluded.value", (str(payload.max_parcel_kg or 0),))
+        return {"max_parcel_kg": _packing_settings(db).max_parcel_kg}
+
+
 @app.post("/api/catalog/products", status_code=201, dependencies=[Depends(require_admin)])
 def create_product(payload: ProductPayload) -> dict[str, Any]:
     with connect() as db:
@@ -1882,21 +2117,30 @@ def update_box(box_id: int, payload: BoxPayload) -> dict[str, Any]:
     if not code or not name:
         raise HTTPException(422, "The box code and name are required.")
     with connect() as db:
-        if db.execute("SELECT 1 FROM box_types WHERE id = ?", (box_id,)).fetchone() is None:
+        stored = db.execute("SELECT * FROM box_types WHERE id = ?", (box_id,)).fetchone()
+        if stored is None:
             raise HTTPException(404, "Box type not found.")
+        capacities = payload.capacities
+        if capacities is None:
+            # A reference count the user clears also drops the imported count for that size;
+            # otherwise the old limit would silently keep applying.
+            capacities = json.loads(stored["capacities"] or "{}")
+            for family, column in REFERENCE_CAPACITY_COLUMNS:
+                if stored[column] and not getattr(payload, column):
+                    capacities.pop(family, None)
         try:
             db.execute(
                 """
                 UPDATE box_types SET code = ?, name = ?, length_cm = ?, width_cm = ?,
                     height_cm = ?, empty_weight_kg = ?, max_weight_kg = ?,
-                    capacities = COALESCE(?, capacities),
+                    capacities = ?,
                     reference_50ml = ?, reference_250ml = ?
                 WHERE id = ?
                 """,
                 (
                     code, name, payload.length_cm, payload.width_cm, payload.height_cm,
                     payload.empty_weight_kg, payload.max_weight_kg,
-                    json.dumps(payload.capacities) if payload.capacities is not None else None,
+                    json.dumps(capacities),
                     payload.reference_50ml, payload.reference_250ml, box_id,
                 ),
             )

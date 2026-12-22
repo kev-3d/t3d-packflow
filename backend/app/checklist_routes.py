@@ -8,26 +8,28 @@ from __future__ import annotations
 
 import json
 import re
-import threading
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
-from . import email_notify, slack_notify
+from . import email_notify, slack_events
+from .auth import User, current_user
 from .database import Database, connect, latest_plan, now_iso
 from .dhl_pricing import load_tariff
+from .shipments_routes import sync_order_status
 
 router = APIRouter()
 
 PACK_STATUSES = ("to_pack", "packed", "picked_up")
 SLOTS = ("morning", "afternoon")
 # Picked-up shipments stay in the response this long, so the board can count today's pickups and undo one.
-PICKED_UP_WINDOW = timedelta(hours=36)
+PICKED_UP_WINDOW = timedelta(days=7)
 
 _SELECT = """SELECT s.id, s.order_id, s.po, s.client, s.destination, s.tracking_number, s.forwarder,
-                    s.pack_status, s.pickup_date, s.pickup_slot, s.picked_up_at, o.order_number
+                    s.pack_status, s.pickup_date, s.pickup_slot, s.picked_up_at, o.order_number,
+                    o.priority
                FROM shipments s LEFT JOIN orders o ON o.id = s.order_id"""
 
 
@@ -75,6 +77,8 @@ def _public(row: Any, contents: dict[int, dict[str, Any]]) -> dict[str, Any]:
         "pickup_date": row["pickup_date"],
         "pickup_slot": row["pickup_slot"],
         "picked_up_at": row["picked_up_at"],
+        # The order's packing priority; manual shipments (no order) count as medium.
+        "priority": row["priority"] or "medium",
     }
 
 
@@ -87,7 +91,7 @@ def _fetch(db: Database, shipment_id: int) -> dict[str, Any]:
 
 @router.get("/api/checklist")
 def list_checklist() -> list[dict[str, Any]]:
-    """Shipments still in the warehouse, plus those picked up in the last 36 hours."""
+    """Shipments still in the warehouse, plus those picked up in the last 7 days (the "Picked up" column)."""
     cutoff = (datetime.now(timezone.utc) - PICKED_UP_WINDOW).isoformat(timespec="seconds")
     with connect() as db:
         rows = db.execute(
@@ -134,14 +138,25 @@ _REFUSED = {
 }
 
 
-def _announce_packed(package: dict[str, Any]) -> None:
-    """Post "packed, ready for pickup" to Slack in the background: the click never waits for Slack,
-    and a Slack failure never affects the package."""
-    threading.Thread(target=slack_notify.notify_package_packed, args=(package,), daemon=True).start()
+def _announce_packed(package: dict[str, Any], actor: str = "") -> None:
+    """Post "packed, ready for pickup" to Slack through the outbox (background, retried):
+    the click never waits for Slack, and a Slack failure never affects the package."""
+    slack_events.package_packed(package, actor)
+
+
+def _announce_picked_up(package: dict[str, Any], email: dict[str, Any] | None = None, actor: str = "") -> None:
+    """Post "picked up, on its way" to Slack through the outbox (background, retried)."""
+    slack_events.package_picked_up(package, email, actor)
+
+
+def _sync_order_of(db: Database, shipment_id: int) -> None:
+    row = db.execute("SELECT order_id FROM shipments WHERE id = ?", (shipment_id,)).fetchone()
+    if row is not None:
+        sync_order_status(db, row["order_id"])
 
 
 @router.patch("/api/checklist/{shipment_id}")
-def update_checklist(shipment_id: int, payload: ChecklistAction) -> dict[str, Any]:
+def update_checklist(shipment_id: int, payload: ChecklistAction, user: User | None = Depends(current_user)) -> dict[str, Any]:
     timestamp = now_iso()
     if payload.action == "assign_pickup":
         if not payload.pickup_date:
@@ -156,19 +171,26 @@ def update_checklist(shipment_id: int, payload: ChecklistAction) -> dict[str, An
     else:
         required, target = _TRANSITIONS[payload.action]
         picked_up_at = timestamp if target == "picked_up" else None
+        # packed_at feeds the Slack digests: set on pack, cleared on unpack, kept through pickup and its undo.
+        packed_at = {"pack": "?", "unpack": "NULL"}.get(payload.action, "packed_at")
         # The status check sits in the WHERE clause, so two people acting at once cannot both win.
-        sql = ("UPDATE shipments SET pack_status = ?, picked_up_at = ?, updated_at = ? "
+        sql = (f"UPDATE shipments SET pack_status = ?, picked_up_at = ?, packed_at = {packed_at}, updated_at = ? "
                "WHERE id = ? AND pack_status = ?")
-        params = (target, picked_up_at, timestamp, shipment_id, required)
+        params = (target, picked_up_at, *((timestamp,) if payload.action == "pack" else ()),
+                  timestamp, shipment_id, required)
     with connect() as db:
         if db.execute(sql, params).rowcount == 0:
             if not db.execute("SELECT 1 FROM shipments WHERE id = ?", (shipment_id,)).fetchone():
                 raise HTTPException(404, "Shipment not found.")
             raise HTTPException(409, _REFUSED[payload.action])
+        # The PO's status follows its package: ready to pack -> packed -> waiting for courier -> shipped.
+        _sync_order_of(db, shipment_id)
         package = _fetch(db, shipment_id)
     if payload.action == "pack":
         # Only the request that really moved it to "packed" gets here (a repeat answers 409 above).
-        _announce_packed(package)
+        _announce_packed(package, slack_events.actor_name(user))
+    elif payload.action == "pick_up":
+        _announce_picked_up(package, None, slack_events.actor_name(user))
     return package
 
 
@@ -329,6 +351,7 @@ def confirm_pickup(
     note: str = Form("", max_length=4000),
     attach_packing_list: bool = Form(False),
     files: list[UploadFile] = File(default=[]),
+    user: User | None = Depends(current_user),
 ) -> dict[str, Any]:
     """Record the pickup and, optionally, e-mail the client. A failed e-mail never undoes the pickup."""
     uploads = _read_uploads(files) if send_email else []
@@ -341,10 +364,13 @@ def confirm_pickup(
             "WHERE id = ? AND pack_status = 'packed'", (timestamp, timestamp, shipment_id)).rowcount
         if updated == 0:
             raise HTTPException(409, _REFUSED["pick_up"])
+        _sync_order_of(db, shipment_id)  # the PO is now Shipped, with or without the e-mail
     # The pickup is committed before talking to the mail server, so a slow or failing send cannot undo it.
     result = _send_and_record(shipment_id, email) if email else {"status": "skipped", "error": None, "recipients": []}
     with connect() as db:
-        return {"package": _fetch(db, shipment_id), "email": result}
+        package = _fetch(db, shipment_id)
+    _announce_picked_up(package, result, slack_events.actor_name(user))
+    return {"package": package, "email": result}
 
 
 @router.post("/api/checklist/{shipment_id}/pickup-email")

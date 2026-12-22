@@ -85,7 +85,8 @@ export function ShipmentChecklist({ notify }: Props) {
   const debouncedQuery = useDebouncedValue(query, 150)
   const [carriers, setCarriers] = useState<Carrier[]>([])
   const [onlyUrgent, setOnlyUrgent] = useState(false)
-  const filters = useMemo<FilterState>(() => ({ query: debouncedQuery, carriers, onlyUrgent }), [debouncedQuery, carriers, onlyUrgent])
+  const [onlyHigh, setOnlyHigh] = useState(false)
+  const filters = useMemo<FilterState>(() => ({ query: debouncedQuery, carriers, onlyUrgent, onlyHigh }), [debouncedQuery, carriers, onlyUrgent, onlyHigh])
 
   // Everything on screen is derived from `packages` — no counter is stored.
   const kanban = useMemo(() => selectKanban(packages, filters, today), [packages, filters, today])
@@ -158,6 +159,7 @@ export function ShipmentChecklist({ notify }: Props) {
     setQuery('')
     setCarriers([])
     setOnlyUrgent(false)
+    setOnlyHigh(false)
   }
 
   const context = useMemo<ChecklistContextValue>(
@@ -186,6 +188,8 @@ export function ShipmentChecklist({ notify }: Props) {
           onToggleCarrier={carrier => setCarriers(list => (list.includes(carrier) ? list.filter(c => c !== carrier) : [...list, carrier]))}
           onlyUrgent={onlyUrgent}
           onToggleUrgent={() => setOnlyUrgent(value => !value)}
+          onlyHigh={onlyHigh}
+          onToggleHigh={() => setOnlyHigh(value => !value)}
           onClear={clearFilters}
           active={active}
           visible={counts.visible}
@@ -229,6 +233,13 @@ export function ShipmentChecklist({ notify }: Props) {
                   title="Packed"
                   packages={kanban.empacados}
                   emptyMessage={active ? 'No packed packages match the filters.' : 'No packed packages yet.'}
+                />
+                <KanbanColumn
+                  kind="retirados"
+                  title="Picked up"
+                  note="Last 7 days"
+                  packages={kanban.retirados}
+                  emptyMessage={active ? 'No picked-up packages match the filters.' : 'Packages collected by the carrier in the last 7 days appear here.'}
                 />
               </div>
             </section>

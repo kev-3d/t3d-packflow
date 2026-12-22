@@ -1,7 +1,6 @@
-import { Badge } from '../components/ui/badge'
 import { Input } from '../components/ui/input'
 import { Button } from '../components/ui/button'
-import { AlertTriangle, Box, FileSpreadsheet, LoaderCircle, PackagePlus, Pencil, Plus, Ruler, Search, Trash2, X } from 'lucide-react'
+import { AlertTriangle, Box, FileSpreadsheet, LoaderCircle, PackagePlus, Plus, Search, Trash2, X } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
@@ -11,6 +10,8 @@ import { displaySku } from '../manualOrder'
 import type { BoxType, Product } from '../types'
 import { ProductThumb } from '../components/ProductThumb'
 import { ProductCard } from '../components/ProductCard'
+import { BoxRow } from '../components/BoxRow'
+import { BoxWeightLimit } from '../components/BoxWeightLimit'
 
 interface CatalogProps {
   products: Product[]
@@ -30,6 +31,16 @@ export function Catalog({ products, boxes, onRefresh, notify }: CatalogProps) {
   const [toDelete, setToDelete] = useState<PendingDelete | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState('')
+
+  // General weight limit of every box; undefined until loaded.
+  const [weightLimit, setWeightLimit] = useState<number | null | undefined>(undefined)
+  useEffect(() => {
+    let active = true
+    api.boxSettings().then(settings => { if (active) setWeightLimit(settings.max_parcel_kg) })
+      .catch(() => { if (active) notify('The general weight limit could not be loaded.', true) })
+    return () => { active = false }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const askDelete = (record: PendingDelete) => { setDeleteError(''); setToDelete(record) }
   const confirmDelete = async () => {
@@ -90,6 +101,7 @@ export function Catalog({ products, boxes, onRefresh, notify }: CatalogProps) {
             <Button className="button button--accent button--small" onClick={() => setShowForm(true)}><Plus size={16} /> {tab === 'products' ? 'Add product' : 'Add box'}</Button>
           </div>}
         </div>
+        {tab === 'boxes' && weightLimit !== undefined && <BoxWeightLimit value={weightLimit} canEdit={isAdmin} onSaved={value => { setWeightLimit(value); notify('General weight limit saved. Recalculate open orders to apply it.') }} />}
         {!(tab === 'products' ? filteredProducts : filteredBoxes).length && <div className="empty-row">{query ? 'No matches. Try another name.' : 'Your catalog is empty.' + (isAdmin ? ' Add a record or import an Excel file.' : ' Ask an administrator to add records.')}</div>}
         {tab === 'products' ? (
           <div className="product-grid" role="list" aria-label="Product catalog">
@@ -103,15 +115,9 @@ export function Catalog({ products, boxes, onRefresh, notify }: CatalogProps) {
           <div className="catalog-table box-table" role="region" aria-label="Box catalog" tabIndex={0}>
             <div className="catalog-table-head"><span>BOX</span><span>INTERNAL DIMENSIONS</span><span>EMPTY WEIGHT</span><span>MAX. WEIGHT</span><span>VOLUME</span><span title="Theoretical number of 50 ml products that fit (reference)">50ML REF.</span><span title="Theoretical number of 250 ml products that fit (reference)">250ML REF.</span><span>STATUS</span></div>
             {filteredBoxes.map((box) => (
-              <div key={box.id} className="catalog-row">
-                <span><i className="box-icon-mini"><Box size={16} /></i><b>{box.code}</b><small>{box.name}</small></span>
-                <span><Ruler size={15} /> {box.length_cm} × {box.width_cm} × {box.height_cm} cm</span>
-                <span>{box.empty_weight_kg.toFixed(2)} kg</span><span>{box.max_weight_kg.toFixed(1)} kg</span>
-                <span>{((box.length_cm * box.width_cm * box.height_cm) / 1000).toFixed(1)} L</span>
-                <span>{box.reference_50ml ?? '—'}</span>
-                <span>{box.reference_250ml ?? '—'}</span>
-                <div className="catalog-row-end"><Badge className="status-pill status-pill--packed"><i />Active</Badge>{isAdmin && <><button type="button" className="row-delete-button row-edit-button" aria-label={`Edit box ${box.code}`} title="Edit box" onClick={() => setEditing(box)}><Pencil size={16} /></button><button type="button" className="row-delete-button" aria-label={`Delete box ${box.code}`} title="Delete box" onClick={() => askDelete({ type: 'boxes', id: box.id, label: box.code })}><Trash2 size={16} /></button></>}</div>
-              </div>
+              <BoxRow key={box.id} box={box} isAdmin={isAdmin} weightLimit={weightLimit ?? null}
+                onSaved={() => { notify(`${box.code} saved. Recalculate open orders to apply it.`); onRefresh() }}
+                onEdit={() => setEditing(box)} onDelete={() => askDelete({ type: 'boxes', id: box.id, label: box.code })} />
             ))}
           </div>
         )}

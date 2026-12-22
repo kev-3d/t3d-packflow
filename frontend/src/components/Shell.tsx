@@ -5,6 +5,7 @@ import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { Menubar, MenubarMenu, MenubarTrigger } from './ui/menubar'
 import { useCurrentUser } from '../auth'
+import { SETTLED_STATUSES } from '../workflow'
 import type { OrderSummary, Page } from '../types'
 
 interface ShellProps {
@@ -42,7 +43,7 @@ export function Shell({ activePage, onNavigate, onUpload, orders, onOpenOrder, c
     return () => { observer.disconnect(); document.documentElement.style.removeProperty('--topbar-h') }
   }, [])
   const matches = query.trim() ? orders.filter(order => `${order.order_number} ${order.client}`.toLowerCase().includes(query.toLowerCase())).slice(0,5) : []
-  const pendingCount = orders.filter(order => order.status !== 'packed').length
+  const pendingCount = orders.filter(order => !SETTLED_STATUSES.has(order.status)).length
 
   // The sections are direct destinations, so the menubar never opens a dropdown:
   // it keeps its roving arrow-key focus, and Enter/Space navigate like a click.

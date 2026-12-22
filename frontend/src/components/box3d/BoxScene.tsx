@@ -17,6 +17,10 @@ export interface BoxSceneProps {
   product: string
   onSelect: (uid: string) => void
   onZoomChange: (zoom: number) => void
+  /** Units that cannot stay where they are (layout editor): drawn red. */
+  invalid?: Record<string, string>
+  /** Keep the camera where the user left it when the box is redrawn (layout editor). */
+  keepView?: boolean
   ref?: Ref<BoxSceneHandle>
 }
 
@@ -58,7 +62,7 @@ function applyViewMode(state: SceneState, top: boolean) {
   placeCamera(state, offset.radius, top ? TOP_POLAR : HOME_POLAR, top ? 0 : offset.theta)
 }
 
-function applyUnitState(state: SceneState, { labels, layer, selected, product }: Pick<BoxSceneProps, 'labels' | 'layer' | 'selected' | 'product'>) {
+function applyUnitState(state: SceneState, { labels, layer, selected, product, invalid }: Pick<BoxSceneProps, 'labels' | 'layer' | 'selected' | 'product' | 'invalid'>) {
   for (const unit of state.units.values()) {
     const { placement, mesh, material, edgeMaterial, label } = unit
     const visible = isInHeightLayer(placement, layer)
@@ -69,9 +73,11 @@ function applyUnitState(state: SceneState, { labels, layer, selected, product }:
     material.transparent = dimmed
     material.opacity = dimmed ? 0.18 : 1
     material.depthWrite = !dimmed
-    material.emissive.set(isSelected ? '#389D9B' : '#000000')
-    material.emissiveIntensity = isSelected ? 0.45 : 0
-    edgeMaterial.color.set(isSelected ? '#0B3B3A' : '#5F6B73')
+    const isInvalid = Boolean(invalid?.[placement.uid])
+    material.color.set(isInvalid ? '#F2A7A7' : colorForProduct(placement.sku))
+    material.emissive.set(isInvalid ? '#C62828' : isSelected ? '#389D9B' : '#000000')
+    material.emissiveIntensity = isInvalid ? (isSelected ? 0.6 : 0.35) : isSelected ? 0.45 : 0
+    edgeMaterial.color.set(isInvalid ? '#B71C1C' : isSelected ? '#0B3B3A' : '#5F6B73')
     edgeMaterial.transparent = dimmed
     edgeMaterial.opacity = dimmed ? 0.25 : 1
     label.element.style.opacity = dimmed ? '0.35' : '1'
@@ -101,12 +107,14 @@ function webglAvailable() {
   }
 }
 
-export default function BoxScene({ box, top, labels, layer, selected, product, onSelect, onZoomChange, ref }: BoxSceneProps) {
+export default function BoxScene({ box, top, labels, layer, selected, product, onSelect, onZoomChange, invalid, keepView, ref }: BoxSceneProps) {
   const hostRef = useRef<HTMLDivElement>(null)
   const stateRef = useRef<SceneState | null>(null)
+  // Camera of the previous drawing of the same carton, restored when keepView is on.
+  const viewRef = useRef<{ key: string; position: THREE.Vector3 } | null>(null)
   const [failed, setFailed] = useState(false)
-  const latest = useRef({ top, labels, layer, selected, product, onSelect, onZoomChange })
-  latest.current = { top, labels, layer, selected, product, onSelect, onZoomChange }
+  const latest = useRef({ top, labels, layer, selected, product, onSelect, onZoomChange, invalid, keepView })
+  latest.current = { top, labels, layer, selected, product, onSelect, onZoomChange, invalid, keepView }
 
   useEffect(() => {
     const host = hostRef.current
@@ -196,8 +204,18 @@ export default function BoxScene({ box, top, labels, layer, selected, product, o
       if (zoom !== lastZoom) { lastZoom = zoom; latest.current.onZoomChange(zoom) }
     })
 
-    placeCamera(state, baseDistance, HOME_POLAR, HOME_AZIMUTH)
-    applyViewMode(state, latest.current.top)
+    const viewKey = `${box.box_type_id}:${box.dimensions_cm.join('x')}`
+    const kept = latest.current.keepView && viewRef.current?.key === viewKey ? viewRef.current.position : null
+    if (kept) {
+      const top = latest.current.top
+      controls.minPolarAngle = top ? TOP_POLAR : 0
+      controls.maxPolarAngle = top ? TOP_POLAR : FLOOR_LIMIT
+      camera.position.copy(kept)
+      controls.update()
+    } else {
+      placeCamera(state, baseDistance, HOME_POLAR, HOME_AZIMUTH)
+      applyViewMode(state, latest.current.top)
+    }
     applyUnitState(state, latest.current)
 
     const resize = () => {
@@ -241,6 +259,7 @@ export default function BoxScene({ box, top, labels, layer, selected, product, o
     renderer.domElement.addEventListener('pointermove', onMove)
 
     return () => {
+      viewRef.current = { key: viewKey, position: camera.position.clone() }
       cancelAnimationFrame(frame)
       observer.disconnect()
       renderer.domElement.removeEventListener('pointerdown', onDown)
@@ -262,7 +281,7 @@ export default function BoxScene({ box, top, labels, layer, selected, product, o
   }, [box])
 
   useEffect(() => { if (stateRef.current) applyViewMode(stateRef.current, top) }, [top])
-  useEffect(() => { if (stateRef.current) applyUnitState(stateRef.current, { labels, layer, selected, product }) }, [labels, layer, selected, product])
+  useEffect(() => { if (stateRef.current) applyUnitState(stateRef.current, { labels, layer, selected, product, invalid }) }, [labels, layer, selected, product, invalid])
 
   useImperativeHandle(ref, () => ({
     rotate(degrees) {

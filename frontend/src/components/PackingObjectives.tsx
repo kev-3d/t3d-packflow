@@ -12,8 +12,6 @@ interface Props {
   busy: boolean
   pending?: PackingObjective
   onSelect: (objective: PackingObjective) => void
-  allowanceCm: number
-  onAllowanceChange: (allowanceCm: number) => void
   /** Active box types the user can pick by hand. */
   boxTypes: BoxType[]
   /** Box type the plan was forced to, or null when it follows a packing goal. */
@@ -23,13 +21,10 @@ interface Props {
   onBoxChange: (boxTypeId: number | null) => void
 }
 
-export const DEFAULT_ALLOWANCE_CM = 0
-const ALLOWANCE_PRESETS = [0, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2]
 const trim = (value: number) => Number(value.toFixed(1)).toString()
 
 /** Compare the best plan for each packing goal, or pack the whole order in one box type picked by hand. */
-export function PackingObjectives({ options, busy, pending, onSelect, allowanceCm, onAllowanceChange, boxTypes, manualBox, customBoxes, onBoxChange }: Props) {
-  const presets = ALLOWANCE_PRESETS.includes(allowanceCm) ? ALLOWANCE_PRESETS : [...ALLOWANCE_PRESETS, allowanceCm].sort((a, b) => a - b)
+export function PackingObjectives({ options, busy, pending, onSelect, boxTypes, manualBox, customBoxes, onBoxChange }: Props) {
   const best = {
     box_count: Math.min(...options.map(o => o.box_count)),
     total_volume_l: Math.min(...options.map(o => o.total_volume_l)),
@@ -57,17 +52,11 @@ export function PackingObjectives({ options, busy, pending, onSelect, allowanceC
               ))}
             </select>
           </label>
-          <label className="packing-allowance" title="Space kept free between the products and each carton wall. Less clearance fits more units per box.">
-            <span>Wall clearance</span>
-            <select value={allowanceCm} disabled={busy} onChange={event => onAllowanceChange(Number(event.target.value))}>
-              {presets.map(value => <option key={value} value={value}>{value} cm{value === DEFAULT_ALLOWANCE_CM ? ' (default)' : ''}</option>)}
-            </select>
-          </label>
         </div>
       </header>
       {customBoxes && (
         <p className="packing-manual-box" role="status">
-          <PackageCheck size={16} aria-hidden="true" /> Boxes chosen carton by carton (your choice). Pick a goal below or "Recommended boxes" to go back to the recommended boxes.
+          <PackageCheck size={16} aria-hidden="true" /> Boxes or their contents chosen by hand (your choice). Pick a goal below or "Recommended boxes" to go back to the recommended boxes.
         </p>
       )}
       {manualBox && (

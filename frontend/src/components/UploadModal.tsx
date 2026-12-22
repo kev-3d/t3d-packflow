@@ -18,7 +18,9 @@ import { api } from '../api'
 import { useDialogFocus } from '../hooks/useDialogFocus'
 import { applyCatalogProduct, displaySku, findCatalogProduct, normalizeName, repriceForCurrency, suggestedDeliveryAddress, type ManualItem } from '../manualOrder'
 import { PAYMENT_TERMS } from '../paymentTerms'
-import type { Client, OrderDetailData, Product } from '../types'
+import type { Client, OrderDetailData, OrderPriority, Product } from '../types'
+import { useCurrentUser } from '../auth'
+import { PrioritySelect } from './Priority'
 import { ClientCombobox } from './ClientCombobox'
 import { LowOrderValueDialog } from './LowOrderValueDialog'
 import { ProductCombobox } from './ProductCombobox'
@@ -39,7 +41,17 @@ type LowValueCheck =
 
 const emptyItem = (): ManualItem => ({ description: '', quantity: 1, unit_price: 0 })
 
-export function UploadModal({ onClose, onComplete, products = [] }: UploadModalProps) {
+export function UploadModal({ onClose, onComplete: finish, products = [] }: UploadModalProps) {
+  const { is_admin: isAdmin } = useCurrentUser()
+  // Admins can set the priority while creating the order; everyone else gets the default, Medium.
+  const [priority, setPriority] = useState<OrderPriority>('medium')
+  const onComplete = async (created: OrderDetailData) => {
+    if (isAdmin && priority !== 'medium') {
+      try { created = await api.setOrderPriority(created.id, priority) }
+      catch { /* The order exists; its priority can still be set from the order page. */ }
+    }
+    finish(created)
+  }
   const [mode, setMode] = useState<'pdf' | 'manual' | 'email'>('pdf')
   const [email, setEmail] = useState({ text: '', client: '', subject: '' })
   const [file, setFile] = useState<File | null>(null)
@@ -255,6 +267,7 @@ export function UploadModal({ onClose, onComplete, products = [] }: UploadModalP
         {busy && <p className="operation-status" role="status">{mode==='pdf'?'Uploading PDF and extracting order details…':mode==='email'?'Extracting products and quantities from your email…':'Saving the order details…'} You will review catalog matches before calculation.</p>}
         {error && <p ref={errorRef} tabIndex={-1} role="alert" id="new-order-error" className="form-error">{error}</p>}
         <footer>
+          {isAdmin && <PrioritySelect value={priority} disabled={busy} label="Priority of the new order" onChange={setPriority} />}
           <Button className="button button--ghost" disabled={busy} onClick={onClose}>Cancel</Button>
           <Button className="button button--accent" disabled={busy || (mode === 'pdf' && !file) || (mode === 'email' && !email.text.trim())} onClick={mode === 'pdf' ? submitPdf : mode === 'email' ? submitEmail : submitManual}>
             {busy ? <LoaderCircle className="spin" size={18} /> : mode === 'pdf' ? <ScanLine size={18} /> : <Check size={18} />}

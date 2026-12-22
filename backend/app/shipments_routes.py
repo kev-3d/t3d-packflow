@@ -24,6 +24,35 @@ _SDS = re.compile(r"\b(sds|msds|safety data sheets?)\b", re.I)
 # Statuses at which an order is ready to be dispatched.
 CANDIDATE_STATUSES = ("ready", "packed", "attention")
 
+# Order statuses after Save & Finish, following its package on the Checklist:
+#   ready_to_pack -> boxed (packed) -> waiting_for_courier (pickup day set) -> shipped (picked up).
+# "boxed" is not "packed": "packed" already means "packing plan calculated" (shown as Packing ready).
+SHIPPING_STATUSES = ("ready_to_pack", "boxed", "waiting_for_courier", "shipped")
+
+
+def order_status_for(pack_status: str, pickup_date: str | None) -> str:
+    """The order status that matches its package's state on the Checklist."""
+    if pack_status == "picked_up":
+        return "shipped"
+    if pack_status == "packed":
+        return "waiting_for_courier" if pickup_date else "boxed"
+    return "ready_to_pack"
+
+
+def sync_order_status(db: Database, order_id: int | None) -> str | None:
+    """Set the order's status from its shipment; returns it, or None when the order has no shipment."""
+    if not order_id:
+        return None
+    row = db.execute(
+        "SELECT pack_status, pickup_date FROM shipments WHERE order_id = ? ORDER BY id DESC LIMIT 1", (order_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    status = order_status_for(row["pack_status"], row["pickup_date"])
+    db.execute("UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND status <> ?",
+               (status, now_iso(), order_id, status))
+    return status
+
 
 def _order_has_chemicals(db: Database, order_id: int) -> bool:
     """Products with TSCA wording are the chemical ones that travel with a safety data sheet."""
@@ -97,8 +126,11 @@ def ensure_order_shipment(db: Database, order_id: int, created_by: str = "") -> 
     so edits made on the Export page are never overwritten.
     """
     if db.execute("SELECT 1 FROM shipments WHERE order_id = ?", (order_id,)).fetchone():
+        sync_order_status(db, order_id)
         return None
-    return _insert(db, order_defaults(db, order_id), date.today().isoformat(), created_by)
+    shipment_id = _insert(db, order_defaults(db, order_id), date.today().isoformat(), created_by)
+    sync_order_status(db, order_id)  # the PO is now on the Checklist: ready to pack
+    return shipment_id
 
 
 def _progress(row: dict[str, Any]) -> dict[str, int]:
@@ -235,6 +267,7 @@ def create_shipment(payload: ShipmentCreate, user: User | None = Depends(current
         elif values["destination"] != detected:
             values.update({field: (0 if values["destination"] == "US" else None) for field in US_ONLY_DOCS})
         shipment_id = _insert(db, values, ship_date, user.email if user else "")
+        sync_order_status(db, values.get("order_id"))
         return _fetch(db, shipment_id)
 
 
@@ -301,7 +334,13 @@ def update_shipment(shipment_id: int, payload: ShipmentUpdate) -> dict[str, Any]
 @router.delete("/api/shipments/{shipment_id}", dependencies=[Depends(require_admin)])
 def delete_shipment(shipment_id: int) -> dict[str, int]:
     with connect() as db:
-        if not db.execute("SELECT 1 FROM shipments WHERE id = ?", (shipment_id,)).fetchone():
+        row = db.execute("SELECT order_id FROM shipments WHERE id = ?", (shipment_id,)).fetchone()
+        if row is None:
             raise HTTPException(404, "Shipment not found.")
         db.execute("DELETE FROM shipments WHERE id = ?", (shipment_id,))
+        if row["order_id"] and sync_order_status(db, row["order_id"]) is None:
+            # No shipment left: the order goes back to "packing plan ready".
+            placeholders = ", ".join("?" for _ in SHIPPING_STATUSES)
+            db.execute(f"UPDATE orders SET status = 'packed', updated_at = ? WHERE id = ? AND status IN ({placeholders})",
+                       (now_iso(), row["order_id"], *SHIPPING_STATUSES))
     return {"deleted_shipment_id": shipment_id}

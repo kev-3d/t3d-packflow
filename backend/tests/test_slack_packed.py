@@ -26,7 +26,7 @@ class PackedMessageTest(unittest.TestCase):
         self.assertIn("PO-123 packed", message["text"])
         self.assertIn("ready for pickup", message["text"])
         body = str(message["blocks"])
-        for expected in ["Fbrc8 LLC", "B3, B5", "DHL · JD0123", "2026-11-30 · Morning"]:
+        for expected in ["Fbrc8 LLC", "B3, B5", "DHL · JD0123", "30/11/2026 · Morning"]:
             self.assertIn(expected, body)
 
     def test_message_without_pickup_or_boxes(self):
@@ -72,7 +72,7 @@ class PackedRouteTest(unittest.TestCase):
 
     def test_pack_announces_once_with_the_package(self):
         package = self.act("pack")
-        self.announce.assert_called_once_with(package)
+        self.announce.assert_called_once_with(package, "")  # no signed-in user in tests
         self.assertEqual(package["status"], "packed")
         with self.assertRaises(HTTPException) as repeated:  # second click / drag: refused, no second message
             self.act("pack")
@@ -90,13 +90,10 @@ class PackedRouteTest(unittest.TestCase):
         self.act("pick_up")
         self.announce.assert_not_called()
 
-    def test_announce_runs_in_background(self):
-        done = threading.Event()
-        with mock.patch.object(checklist_routes.slack_notify, "notify_package_packed",
-                               side_effect=lambda package: done.set()) as notify:
-            REAL_ANNOUNCE(PACKAGE)  # the unpatched helper
-            self.assertTrue(done.wait(2))
-        notify.assert_called_once_with(PACKAGE)
+    def test_announce_goes_through_the_slack_events(self):
+        with mock.patch.object(checklist_routes.slack_events, "package_packed") as packed:
+            REAL_ANNOUNCE(PACKAGE, "Ana")  # the unpatched helper
+        packed.assert_called_once_with(PACKAGE, "Ana")
 
 
 if __name__ == "__main__":

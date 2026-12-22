@@ -25,6 +25,23 @@ PAGE = """
 </body></html>
 """
 
+# Trimmed copy of the table on https://www.dhl.com/mt-en/.../surcharges/fuel-surcharge.html (late 2026):
+# one table, International column first, Domestic second, followed by the fuel index bands.
+DHL_COM_PAGE = """
+<html><body>
+<table><thead><tr><th>Effective Date</th>
+ <th>International Time Definite (Calculated from Jet Fuel Index below)</th>
+ <th>Domestic Time Definite (Calculated from Diesel Fuel Index below)</th></tr></thead>
+<tbody>
+ <tr><td>28 December-03 January 2027</td><td>40.50%</td><td>30.00%</td></tr>
+ <tr><td>21-27 December 2026</td><td>41.75%</td><td>31.50%</td></tr>
+ <tr><td>30 November-06 December 2026</td><td>48.00%</td><td>37.50%</td></tr>
+</tbody></table>
+<p>At Least But Less Than Surcharge</p>
+<table><tr><td>$2.43</td><td>$2.47</td><td>25.00%</td></tr></table>
+</body></html>
+"""
+
 
 class FuelPageParsingTests(unittest.TestCase):
     def test_reads_only_the_international_table_from_the_html(self):
@@ -34,6 +51,28 @@ class FuelPageParsingTests(unittest.TestCase):
             {"from": "2026-11-30", "to": "2026-12-06", "pct": 48.0},
             {"from": "2026-12-28", "to": "2027-01-03", "pct": 47.5},
         ])
+
+    def test_reads_the_international_column_of_the_current_dhl_com_layout(self):
+        weeks = parse_fuel_text(html_to_text(DHL_COM_PAGE))
+        self.assertEqual(weeks, [
+            {"from": "2026-11-30", "to": "2026-12-06", "pct": 48.0},
+            {"from": "2026-12-21", "to": "2026-12-27", "pct": 41.75},
+            {"from": "2026-12-28", "to": "2027-01-03", "pct": 40.5},
+        ])
+
+    def test_refresh_works_with_the_current_dhl_com_layout(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        original = database.DB_PATH
+        try:
+            database.DB_PATH = Path(tmp.name) / "fuel.db"
+            database.init_db()
+            reset_web_cache()
+            self.assertEqual(refresh_fuel_from_web(lambda: DHL_COM_PAGE)["status"], "updated")
+            self.assertEqual(fuel_for(date(2026, 12, 24))["pct"], 41.75)
+        finally:
+            reset_web_cache()
+            database.DB_PATH = original
+            tmp.cleanup()
 
     def test_a_page_without_the_table_is_rejected(self):
         with self.assertRaises(ValueError):

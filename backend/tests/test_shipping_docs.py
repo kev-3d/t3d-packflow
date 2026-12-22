@@ -107,7 +107,8 @@ class PackingListTests(unittest.TestCase):
         self.assertEqual(pages, shipment["totals"]["boxes"])
         total = shipment["totals"]["boxes"]
         for box in shipment["boxes"]:
-            self.assertIn(f"BOX {box['sequence']}/{total}", text)
+            self.assertIn(f"BOX {box['sequence']} OF {total}", text)
+            self.assertIn(f"{box['sequence']} / {total}", text)
         self.assertIn(shipment["boxes"][0]["lines"][0]["code"], text)
         self.assertIn("Synthetic GmbH", text)
 
@@ -120,12 +121,14 @@ class PackingListTests(unittest.TestCase):
             export_box_labels(order["id"], 99)
         self.assertEqual(ctx.exception.status_code, 404)
 
-    def test_label_is_10_by_10_cm(self):
+    def test_label_is_4_by_6_inches_portrait_without_qr(self):
         shipment = build_shipment(self.synthetic_order(lines=3))
         page = PdfReader(io.BytesIO(render_box_labels_pdf(shipment, 1))).pages[0]
-        # 10 cm = 283.46 pt
-        self.assertAlmostEqual(float(page.mediabox.width), 283.46, places=1)
-        self.assertAlmostEqual(float(page.mediabox.height), 283.46, places=1)
+        # 4 x 6 in = 288 x 432 pt, portrait, for label printers
+        self.assertAlmostEqual(float(page.mediabox.width), 288, places=1)
+        self.assertAlmostEqual(float(page.mediabox.height), 432, places=1)
+        import app.labels as labels
+        self.assertFalse(hasattr(labels, "box_qr_payload"))
 
     def test_small_box_lists_every_line(self):
         shipment = build_shipment(self.synthetic_order(lines=3))

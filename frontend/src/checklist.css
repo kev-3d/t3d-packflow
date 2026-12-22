@@ -181,7 +181,8 @@
 
 /* ---------- zones ---------- */
 .ck-zones { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ck-3); }
-@media (min-width: 900px) { .ck-zones { grid-template-columns: minmax(400px, 2fr) minmax(0, 3fr); } }
+/* Packing has three columns (To pack, Packed, Picked up), so it gets half the width next to the pickup days. */
+@media (min-width: 900px) { .ck-zones { grid-template-columns: minmax(520px, 1fr) minmax(0, 1fr); } }
 .ck-zone {
   min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden;
   background: var(--ck-surface); border: 1px solid var(--ck-line); border-radius: var(--ck-radius-lg);
@@ -196,7 +197,7 @@
 .ck-col { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
 .ck-col + .ck-col { border-top: 1px solid var(--ck-line); }
 @media (min-width: 561px) {
-  .ck-kanban { grid-template-columns: 1fr 1fr; }
+  .ck-kanban { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .ck-col + .ck-col { border-top: 0; border-left: 1px solid var(--ck-line); }
 }
 .ck-col__head {
@@ -206,6 +207,11 @@
 .ck-col__head h3 { font: 700 15px/1.2 'Plus Jakarta Sans', sans-serif; color: var(--ck-accent-text); }
 .ck-col[data-kind="por_empacar"] { --ck-accent: var(--ck-amber); --ck-accent-soft: var(--ck-amber-soft); --ck-accent-text: var(--ck-amber-text); }
 .ck-col[data-kind="empacados"] { --ck-accent: var(--ck-blue); --ck-accent-soft: var(--ck-blue-soft); --ck-accent-text: var(--ck-blue-text); }
+.ck-col[data-kind="retirados"] { --ck-accent: var(--ck-green); --ck-accent-soft: var(--ck-green-soft); --ck-accent-text: var(--ck-green); }
+.ck-col__note { display: block; margin-top: 2px; color: var(--ck-text-3); font: 600 11px/1.2 'Manrope', sans-serif; letter-spacing: 0; }
+/* Picked-up cards are a record: calmer than the active ones. */
+.ck-col[data-kind="retirados"] .ck-card { background: var(--ck-surface-2); }
+.ck-picked { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; color: var(--ck-green); font-size: 12px; font-weight: 700; }
 .ck-col__body, .ck-day__body { flex: 1; min-height: 0; overflow-y: auto; padding: var(--ck-2); overscroll-behavior: contain; transition: background var(--ck-dur); }
 /* While the page scrolls (phones/tablets), each list is capped to the visible viewport so its own scroll stays usable. */
 .ck-col__body, .ck-day__body { max-height: 60vh; max-height: 60dvh; }
@@ -262,8 +268,9 @@
 .ck-card[draggable="true"]:active { cursor: grabbing; }
 .ck-card[data-urgency="urgent"] { border-color: var(--ck-red-line); background: var(--ck-red-tint); }
 .ck-card[data-urgency="late"] { border-color: var(--ck-red); box-shadow: 0 0 0 1px var(--ck-red), 0 1px 2px #1717170A; background: var(--ck-red-tint); }
-.ck-card__head { display: flex; align-items: center; justify-content: space-between; gap: var(--ck-2); min-width: 0; }
-.ck-card__client { min-width: 0; overflow-wrap: anywhere; font: 700 14px/1.3 'Plus Jakarta Sans', sans-serif; color: var(--ck-text); }
+/* In narrow columns the carrier badge drops below the client name instead of squeezing it mid-word. */
+.ck-card__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px var(--ck-2); min-width: 0; }
+.ck-card__client { flex: 1 1 110px; min-width: 0; overflow-wrap: break-word; font: 700 14px/1.3 'Plus Jakarta Sans', sans-serif; color: var(--ck-text); }
 .ck-card__po { color: var(--ck-text-2); font-size: 13px; line-height: 1.35; }
 .ck-card__po b { color: var(--ck-text); font: 800 13px/1.35 ui-monospace, 'SF Mono', Menlo, Consolas, monospace; letter-spacing: -.01em; }
 .ck-card__detail { color: var(--ck-text-3); font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; }
@@ -464,3 +471,9 @@
 
 /* Pickup labels now carry a full dd/mm/yyyy date: trim long ones cleanly in narrow cards. */
 .ck-select select { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+
+/* Order priority (orange): kept apart from the red date-based Urgent / Overdue. */
+.ck-card[data-priority="high"] { box-shadow: inset 4px 0 0 #E87722; }
+.ck-tag--high { background: #E87722; color: #ffffff; border: 1px solid #c9631a; }
+.ck-chip--high[aria-pressed="true"] { background: rgba(232,119,34,.12); border-color: #E87722; color: #8a4210; }
+.ck-card__foot > .ck-tag--high:has(+ .ck-tag) { margin-right: 0; }

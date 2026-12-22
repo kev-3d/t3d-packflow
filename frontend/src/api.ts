@@ -1,7 +1,7 @@
 import type { RecommendationPreview } from './workflow'
 import type { ApiChecklistPackage, ApiPickupSlot } from './checklist/model'
 import type { PackingListDraft, PackingListState, SignatoryOptions } from './packingList'
-import type { AnalysisReport, AppUser, AuthConfig, BoxType, Client, ClientImportResult, ClientInput, ClientRequirement, ClientRequirementInput, ClientRequirementsImportResult, CurrentUser, DashboardData, DhlConfig, NewUserInput, NewUserResult, OrderDetailData, OrderSummary, Product, ShippingQuoteInputs, ShippingQuoteResponse, Shipment, ShipmentFilters, ShipmentInput, ShipmentOrderCandidate, ShipmentOrderDefaults, ShipmentUpdate, TscaDraft, TscaState, UserUpdate } from './types'
+import type { AnalysisReport, AppUser, AuthConfig, BoxSettings, BoxType, Client, ClientImportResult, ClientInput, ClientRequirement, ClientRequirementInput, ClientRequirementsImportResult, CurrentUser, DashboardData, DhlConfig, LayoutBox, ManualBoxContents, MoveAnswer, NewUserInput, NewUserResult, OrderDetailData, OrderPriority, OrderSummary, PackingResult, Product, ShippingQuoteInputs, ShippingQuoteResponse, Shipment, ShipmentFilters, ShipmentInput, ShipmentOrderCandidate, ShipmentOrderDefaults, ShipmentUpdate, SlackEvent, SlackOutboxEntry, SlackSettings, DigestKind, DigestPreview, DigestSchedule, TscaDraft, TscaState, UserUpdate } from './types'
 
 export class ApiError extends Error {
   constructor(message: string, public readonly status: number, public readonly details: unknown) { super(message); this.name = 'ApiError' }
@@ -68,6 +68,14 @@ export const api = {
   },
   me: () => request<CurrentUser>('/auth/me'),
   users: () => request<AppUser[]>('/admin/users'),
+  slackSettings: () => request<SlackSettings>('/settings/slack'),
+  updateSlackSettings: (changes: { events?: Partial<Record<SlackEvent, boolean>>; mentions?: { user_ids?: string[]; events?: Partial<Record<SlackEvent, boolean>> }; digests?: Partial<DigestSchedule> }) =>
+    request<SlackSettings>('/settings/slack', jsonBody('PUT', changes)),
+  sendSlackTest: () => request<{ status: 'sent' | 'failed' | 'skipped' }>('/settings/slack/test', { method: 'POST' }),
+  previewSlackDigest: (kind: DigestKind) => request<DigestPreview>(`/settings/slack/digests/${kind}/preview`),
+  sendSlackDigest: (kind: DigestKind) => request<{ status: 'sent' | 'failed' | 'skipped' }>(`/settings/slack/digests/${kind}/send`, { method: 'POST' }),
+  slackOutbox: (limit = 30) => request<SlackOutboxEntry[]>(`/slack/outbox?limit=${limit}`),
+  resendSlackMessage: (id: number) => request<SlackOutboxEntry>(`/slack/outbox/${id}/resend`, { method: 'POST' }),
   createUser: (payload: NewUserInput) => request<NewUserResult>('/admin/users', jsonBody('POST', payload)),
   updateUser: (id: number, payload: UserUpdate) => request<AppUser>(`/admin/users/${id}`, jsonBody('PATCH', payload)),
   resendInvitation: (id: number) => request<Pick<NewUserResult, 'invitation' | 'invitation_error'>>(`/admin/users/${id}/invitation`, { method: 'POST' }),
@@ -93,6 +101,8 @@ export const api = {
   savePackingPlan: (id: number) => request<AnalysisReport>(`/orders/${id}/reports`, { method: 'POST' }),
   deleteAllOrders: () => request<{ deleted_orders: number }>('/orders', { method: 'DELETE' }),
   deleteOrder: (id: number) => request<{ deleted_order_id: number; order_number: string }>(`/orders/${id}`, { method: 'DELETE' }),
+  setOrderPriority: (id: number, priority: OrderPriority) =>
+    request<OrderDetailData>(`/orders/${id}/priority`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ priority }) }),
   reviewOrder: (id: number, payload: object) =>
     request<OrderDetailData>(`/orders/${id}`, {
       method: 'PATCH',
@@ -109,6 +119,27 @@ export const api = {
     const suffix = query.toString() ? `?${query}` : ''
     return request(`/orders/${id}/analyze${suffix}`, { method: 'POST' })
   },
+  /** Pack the order with the contents of every carton chosen by hand (422 with the reasons when a box cannot hold them). */
+  setBoxContents: (orderId: number, boxes: ManualBoxContents[]) =>
+    request<PackingResult>(`/orders/${orderId}/plan/boxes`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ boxes }),
+    }),
+  /** Save where every unit goes, placed by hand (422 with the reasons when a box is not valid). */
+  setBoxLayout: (orderId: number, boxes: LayoutBox[]) =>
+    request<PackingResult>(`/orders/${orderId}/plan/layout`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ boxes }),
+    }),
+  /** Where one unit would go in another box of a layout being edited; nothing is saved. */
+  moveLayoutUnit: (orderId: number, boxes: LayoutBox[], fromBox: number, index: number, toBox: number | null) =>
+    request<MoveAnswer>(`/orders/${orderId}/plan/layout/move`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ boxes, from_box: fromBox, index, to_box: toBox }),
+    }),
   addSuggestedItem: (orderId: number, sourceItemId: number, quantity: number, expectedPlanId?: number) =>
     request<OrderDetailData>(`/orders/${orderId}/suggested-items`, {
       method: 'POST',
@@ -223,6 +254,13 @@ export const api = {
   deleteProductImage: (id: number) =>
     request<{ product_id: number; image_updated_at: null }>(`/catalog/products/${id}/image`, { method: 'DELETE' }),
   deleteProduct: (id: number) => request<{ deleted_product_id: number; name: string }>(`/catalog/products/${id}`, { method: 'DELETE' }),
+  boxSettings: () => request<BoxSettings>('/catalog/box-settings'),
+  updateBoxSettings: (settings: BoxSettings) =>
+    request<BoxSettings>('/catalog/box-settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settings),
+    }),
   deleteBox: (id: number) => request<{ deleted_box_id: number; code: string }>(`/catalog/boxes/${id}`, { method: 'DELETE' }),
   createBox: (payload: object) =>
     request<BoxType>('/catalog/boxes', {

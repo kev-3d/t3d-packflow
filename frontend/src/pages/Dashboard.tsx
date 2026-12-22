@@ -1,6 +1,6 @@
 import { Badge } from '../components/ui/badge'
 import { useEffect, useState } from 'react'
-import { ArrowRight, Box, ChevronRight, ClipboardList, Package, Scale } from 'lucide-react'
+import { ArrowRight, Box, ChevronRight, ClipboardList, Package, Scale, Zap } from 'lucide-react'
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from 'recharts'
 import { api } from '../api'
 import { statusLabel } from '../workflow'
@@ -21,9 +21,12 @@ interface DashboardProps {
   onUpload: () => void
   onViewOrders: () => void
   onOpenChecklist: () => void
+  /** Opens Orders filtered on High priority. */
+  onViewHighPriority?: () => void
 }
 
-export function Dashboard({ data, onOpenOrder, onUpload, onViewOrders, onOpenChecklist }: DashboardProps) {
+export function Dashboard({ data, onOpenOrder, onUpload, onViewOrders, onOpenChecklist, onViewHighPriority }: DashboardProps) {
+  const highPending = data.kpis.high_priority_pending ?? 0
   const latest = data.orders.find(order => (order.box_count ?? 0) > 0)
   const user = useCurrentUser()
   const greeting = useGreeting()
@@ -46,6 +49,11 @@ export function Dashboard({ data, onOpenOrder, onUpload, onViewOrders, onOpenChe
   ]
   return <div className="page dashboard-page">
     <header className="page-header"><div><h1>{greeting}{name ? `, ${name} 🖐🏼` : ''}</h1><p>Organize your orders and make the most of every box.</p></div></header>
+    {highPending > 0 && <button type="button" className="priority-banner priority-banner--action" onClick={onViewHighPriority ?? onViewOrders}>
+      <Zap size={18} aria-hidden="true" />
+      <span><b>{highPending} high priority {highPending === 1 ? 'order' : 'orders'}</b> still to pack</span>
+      <span className="priority-banner__go">View <ArrowRight size={16} aria-hidden="true" /></span>
+    </button>}
     <Card className="efficiency-card">
       <div className="efficiency-chart"><h2>Packing efficiency</h2>
         {series.length ? <ChartContainer config={{value:{label:'Utilization',color:'#242424'}}} className="h-44 w-full" aria-label="Utilization of the latest calculated orders">

@@ -1,4 +1,4 @@
-import { Inbox, PackageCheck } from 'lucide-react'
+import { Inbox, PackageCheck, Truck } from 'lucide-react'
 import { useId, useState, type DragEvent, type ReactNode } from 'react'
 import type { Package } from '../../checklist/model'
 import { draggedId, draggedStatus, useChecklist } from './context'
@@ -40,24 +40,27 @@ export function useDropTarget(accepts: (status: string) => boolean, onDropPackag
 }
 
 type KanbanColumnProps = {
-  kind: 'por_empacar' | 'empacados'
+  kind: 'por_empacar' | 'empacados' | 'retirados'
   title: string
   packages: Package[]
   emptyMessage: string
+  /** Small text under the title (e.g. the period a column covers). */
+  note?: string
 }
 
-export function KanbanColumn({ kind, title, packages, emptyMessage }: KanbanColumnProps) {
+export function KanbanColumn({ kind, title, packages, emptyMessage, note }: KanbanColumnProps) {
   const { actions } = useChecklist()
   const headingId = useId()
+  // "Picked up" is a record, not a drop target: a pickup is confirmed with its own dialog.
   const drop = useDropTarget(
-    status => (kind === 'empacados' ? status === 'por_empacar' : status === 'empacado'),
+    status => (kind === 'empacados' ? status === 'por_empacar' : kind === 'por_empacar' && status === 'empacado'),
     pkg => (kind === 'empacados' ? actions.markPacked(pkg) : actions.markUnpacked(pkg)),
   )
   const count = packages.length
   return (
     <section className="ck-col" data-kind={kind} aria-labelledby={headingId}>
       <header className="ck-col__head">
-        <h3 id={headingId}>{title}</h3>
+        <h3 id={headingId}>{title}{note && <small className="ck-col__note">{note}</small>}</h3>
         <span className="ck-count" aria-label={`${count} ${count === 1 ? 'package' : 'packages'}`}>{count}</span>
       </header>
       <div className="ck-col__body" data-focus-scope tabIndex={-1} data-drop-over={drop.over || undefined} {...drop.handlers}>
@@ -66,7 +69,7 @@ export function KanbanColumn({ kind, title, packages, emptyMessage }: KanbanColu
             {packages.map(pkg => <li key={pkg.id}><PackageCard pkg={pkg} placement={kind} /></li>)}
           </ul>
         ) : (
-          <EmptyState icon={kind === 'empacados' ? <PackageCheck aria-hidden="true" size={20} /> : undefined}>{emptyMessage}</EmptyState>
+          <EmptyState icon={kind === 'empacados' ? <PackageCheck aria-hidden="true" size={20} /> : kind === 'retirados' ? <Truck aria-hidden="true" size={20} /> : undefined}>{emptyMessage}</EmptyState>
         )}
       </div>
     </section>
