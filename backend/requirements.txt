@@ -10,3 +10,4 @@ psycopg-pool==3.3.3
 PyJWT[crypto]==2.15.1
 pillow==13.0.0
 tzdata==2026.6
+httpx==0.28.1
