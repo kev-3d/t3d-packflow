@@ -1,10 +1,11 @@
 import { UserButton } from '@clerk/react'
 import { Bell, Boxes, Building2, ClipboardCheck, FileStack, Home, Plus, Search, Truck, Users } from 'lucide-react'
-import { useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { Menubar, MenubarMenu, MenubarTrigger } from './ui/menubar'
 import { useCurrentUser } from '../auth'
+import { SETTLED_STATUSES } from '../workflow'
 import type { OrderSummary, Page } from '../types'
 
 interface ShellProps {
@@ -29,8 +30,20 @@ const navigation = [
 export function Shell({ activePage, onNavigate, onUpload, orders, onOpenOrder, children }: ShellProps) {
   const { is_admin: isAdmin } = useCurrentUser()
   const [query, setQuery] = useState('')
+  const topbarRef = useRef<HTMLElement>(null)
+  // Publish the bar's real height (it wraps to two rows on phones) so full-height pages can size
+  // themselves against the dynamic viewport: calc(100dvh - var(--topbar-h)).
+  useEffect(() => {
+    const bar = topbarRef.current
+    if (!bar) return
+    const publish = () => document.documentElement.style.setProperty('--topbar-h', `${Math.round(bar.getBoundingClientRect().height)}px`)
+    publish()
+    const observer = new ResizeObserver(publish)
+    observer.observe(bar)
+    return () => { observer.disconnect(); document.documentElement.style.removeProperty('--topbar-h') }
+  }, [])
   const matches = query.trim() ? orders.filter(order => `${order.order_number} ${order.client}`.toLowerCase().includes(query.toLowerCase())).slice(0,5) : []
-  const pendingCount = orders.filter(order => order.status !== 'packed').length
+  const pendingCount = orders.filter(order => !SETTLED_STATUSES.has(order.status)).length
 
   // The sections are direct destinations, so the menubar never opens a dropdown:
   // it keeps its roving arrow-key focus, and Enter/Space navigate like a click.
@@ -42,10 +55,10 @@ export function Shell({ activePage, onNavigate, onUpload, orders, onOpenOrder, c
   return (
     <div className="app-shell app-shell--topnav">
       <a className="skip-link" href="#main-content">Skip to content</a>
-      <header className="topbar">
+      <header className="topbar" ref={topbarRef}>
         <div className="topbar-brand">
           <img className="brand-symbol brand-logo" src="/logo.jpg" width={32} height={32} alt="Thought3D logo" />
-          <div><strong>PackFlow<span style={{ color: 'var(--brand-orange)' }}>.</span></strong><small>by Thought3D</small></div>
+          <div><strong>OptimusPack<span style={{ color: 'var(--brand-orange)' }}>.</span></strong><small>by Thought3D</small></div>
         </div>
         <nav className="topbar-nav" aria-label="Main navigation">
           <Menubar value="" onValueChange={() => {}} className="topbar-menubar">

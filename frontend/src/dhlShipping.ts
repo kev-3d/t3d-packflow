@@ -14,6 +14,20 @@ export function demandFor(config: DhlConfig, code: string, date: string) {
   return { perKg: active ? demand.rates[region] : 0, region, label: region_labels[region], active }
 }
 
+/** VAT applies only inside the EU VAT area; unknown or non-EU destinations are zero-rated exports. */
+export function isEuVat(config: DhlConfig, code: string): boolean {
+  return Boolean(config.destinations.find(d => d.code === code)?.eu_vat)
+}
+
+/** Keep VAT consistent with the destination: 0 outside the EU, the default when moving back into it. */
+export function withVatRule(config: DhlConfig, inputs: ShippingQuoteInputs, previousDestination?: string): ShippingQuoteInputs {
+  if (!inputs.destination || isEuVat(config, inputs.destination)) {
+    const cameFromExport = previousDestination !== undefined && Boolean(previousDestination) && !isEuVat(config, previousDestination)
+    return cameFromExport ? { ...inputs, vat_pct: config.surcharges.defaults.vat_pct } : inputs
+  }
+  return inputs.vat_pct === 0 ? inputs : { ...inputs, vat_pct: 0 }
+}
+
 export function todayIso(now = new Date()): string {
   const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
   return local.toISOString().slice(0, 10)
@@ -25,9 +39,9 @@ export function initialInputs(config: DhlConfig, saved: SavedShippingQuote | nul
     const inputs = { ...saved.inputs }
     if (inputs.fuel_source === 'saved') inputs.fuel_source = 'dhl'
     if (inputs.demand_source === 'saved') inputs.demand_source = 'dhl'
-    return inputs
+    return withVatRule(config, inputs)
   }
-  return {
+  return withVatRule(config, {
     destination: detected || '',
     shipment_date: today > config.meta.valid_to ? config.meta.valid_to : today,
     service: 'express_worldwide',
@@ -39,7 +53,7 @@ export function initialInputs(config: DhlConfig, saved: SavedShippingQuote | nul
     vat_pct: config.surcharges.defaults.vat_pct,
     remote_area: false,
     other_eur: 0,
-  }
+  })
 }
 
 /** What is sent: DHL-schedule values are resolved on the server, so they are dropped here. */

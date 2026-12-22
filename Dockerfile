@@ -51,10 +51,12 @@ FROM backend-base AS runtime
 ENV PORT=10000 \
     PACKFLOW_FRONTEND_DIR=/app/frontend \
     PACKFLOW_SEED_REFERENCE_CATALOG=true
+COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/packflow-entrypoint
 COPY backend/app/ ./app/
 COPY --from=frontend-build /build/frontend/dist/ /app/frontend/
 USER packflow
 VOLUME ["/app/data"]
+ENTRYPOINT ["packflow-entrypoint"]
 EXPOSE 10000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD python -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/api/health' % os.environ.get('PORT','10000'), timeout=4)" || exit 1

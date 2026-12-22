@@ -8,12 +8,12 @@ async function loadModule(path) {
   const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 } })
   return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 }
-const { fuelFor, demandFor, initialInputs, quotePayload, canAutoQuote, formatMoney, numberOrNull, todayIso } = await loadModule('../src/dhlShipping.ts')
+const { fuelFor, demandFor, initialInputs, quotePayload, canAutoQuote, formatMoney, numberOrNull, todayIso, isEuVat, withVatRule } = await loadModule('../src/dhlShipping.ts')
 
 const config = {
   meta: { version: 'DHL-MT-2026', currency: 'EUR', origin: 'MT', valid_to: '2026-12-31', volumetric_divisor: 5000, notes: [] },
   services: [],
-  destinations: [{ code: 'DE', name: 'Germany', zone: 1, demand_region: 'europe' }, { code: 'AF', name: 'Afghanistan', zone: 6, demand_region: 'rest_of_world' }],
+  destinations: [{ code: 'DE', name: 'Germany', zone: 1, demand_region: 'europe', eu_vat: true }, { code: 'AF', name: 'Afghanistan', zone: 6, demand_region: 'rest_of_world', eu_vat: false }],
   surcharges: {
     fuel: { weeks: [{ from: '2026-11-09', to: '2026-11-15', pct: 50 }, { from: '2026-11-16', to: '2026-11-22', pct: 49.5 }] },
     demand: { valid_from: '2026-10-01', valid_to: '2027-02-05', origin_region: 'Europe',
@@ -71,4 +71,17 @@ test('formatting helpers', () => {
   assert.equal(numberOrNull('0'), 0)
   assert.equal(numberOrNull('abc'), null)
   assert.equal(todayIso(new Date(2026, 10, 12, 23, 30)), '2026-11-12')
+})
+
+test('VAT is 0 outside the EU and returns to the default when moving back', () => {
+  assert.equal(isEuVat(config, 'DE'), true)
+  assert.equal(isEuVat(config, 'AF'), false)
+  assert.equal(initialInputs(config, null, 'AF', '2026-11-13').vat_pct, 0)
+  assert.equal(initialInputs(config, null, 'DE', '2026-11-13').vat_pct, 18)
+  const savedNonEu = initialInputs(config, { inputs: { ...initialInputs(config, null, 'DE', '2026-11-13'), destination: 'AF', vat_pct: 18 } }, null, '2026-11-13')
+  assert.equal(savedNonEu.vat_pct, 0)
+  const exportInputs = withVatRule(config, { ...initialInputs(config, null, 'DE', '2026-11-13'), destination: 'AF' }, 'DE')
+  assert.equal(exportInputs.vat_pct, 0)
+  assert.equal(withVatRule(config, { ...exportInputs, destination: 'DE' }, 'AF').vat_pct, 18)
+  assert.equal(withVatRule(config, { ...initialInputs(config, null, 'DE', '2026-11-13'), vat_pct: 20 }, 'DE').vat_pct, 20)
 })

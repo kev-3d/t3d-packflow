@@ -62,3 +62,46 @@ test('product colours are deterministic and match the original palette', () => {
 test('fit distance grows with the field of view shrinking', () => {
   assert.ok(scene.fitDistance(box, 30) > scene.fitDistance(box, 60))
 })
+
+const edit = await loadModule('../src/components/box3d/layoutEdit.ts')
+const cube = (uid, position, extra = {}) => ({ uid, sku: uid[0], name: uid, position, dimensions: [10, 10, 10], ...extra })
+const draft = placements => ({ box_type_id: 1, box_code: 'B', box_name: 'Box', dimensions_cm: [30, 20, 20], placements })
+
+test('layout editor: problems name the reason', () => {
+  assert.deepEqual(edit.layoutProblems(draft([cube('a1', [0, 0, 0]), cube('b1', [10, 0, 0])])), {})
+  assert.match(edit.unitProblem(draft([cube('a1', [0, 0, 0]), cube('b1', [5, 0, 0])]), 'b1'), /Overlaps a1/)
+  assert.match(edit.unitProblem(draft([cube('a1', [25, 0, 0])]), 'a1'), /Sticks out/)
+  // 30 % of the base rests on a1: under the 40 % minimum. 50 % and 70 % are fine.
+  assert.match(edit.unitProblem(draft([cube('a1', [0, 0, 0]), cube('b1', [7, 0, 10])]), 'b1'), /Only 30% of its base/)
+  assert.equal(edit.unitProblem(draft([cube('a1', [0, 0, 0]), cube('b1', [5, 0, 10])]), 'b1'), null)
+  assert.equal(edit.unitProblem(draft([cube('a1', [0, 0, 0]), cube('b1', [3, 0, 10])]), 'b1'), null)
+  assert.equal(edit.unitProblem(draft([cube('a1', [0, 0, 0]), cube('b1', [3, 0, 10])]), 'b1', 1), 'Only 70% of its base rests on the units below; at least 100% is needed.')
+  // A narrow strip under one side holds 40 % but not the centre.
+  const strip = { uid: 's1', sku: 'S', name: 's1', position: [0, 0, 0], dimensions: [4, 10, 10] }
+  assert.match(edit.unitProblem(draft([strip, cube('b1', [0, 0, 10])]), 'b1', 0.3), /centre is not over/)
+  assert.equal(edit.unitProblem(draft([strip, { ...strip, uid: 's2', position: [6, 0, 0] }, cube('b1', [0, 0, 10])]), 'b1'), null)
+  assert.match(edit.unitProblem(draft([cube('a1', [0, 0, 0], { fragile: true }), cube('b1', [0, 0, 10])]), 'b1'), /fragile/)
+})
+
+test('layout editor: snapping stops at faces and walls, then gravity drops the unit', () => {
+  const box = draft([cube('a1', [0, 0, 0]), cube('b1', [0, 0, 10])])
+  // b1 slides right off a1: it snaps to a1's right face (x = 10) and falls to the floor.
+  const moved = edit.nudge(box, 'b1', 0, 1, true)
+  assert.deepEqual(moved.placements[1].position, [10, 0, 0])
+  // Next stop is the wall.
+  assert.deepEqual(edit.nudge(moved, 'b1', 0, 1, true).placements[1].position, [20, 0, 0])
+  // Fixed steps of 0.5 cm.
+  assert.deepEqual(edit.nudge(box, 'b1', 1, 1, false).placements[1].position, [0, 0.5, 10])
+})
+
+test('layout editor: rotation cycles through the allowed orientations', () => {
+  const slab = { uid: 's1', sku: 'S', name: 's1', position: [0, 0, 0], dimensions: [20, 10, 5] }
+  assert.equal(edit.orientations(slab).length, 6)
+  assert.equal(edit.orientations({ ...slab, rotation_allowed: false }).length, 2)
+  let box = draft([slab])
+  const seen = new Set()
+  for (let i = 0; i < 6; i++) { box = edit.rotate(box, 's1'); seen.add(box.placements[0].dimensions.join('x')) }
+  assert.equal(seen.size, 6)
+  const upright = edit.rotate(draft([{ ...slab, rotation_allowed: false }]), 's1')
+  assert.deepEqual(upright.placements[0].dimensions, [10, 20, 5])
+})

@@ -1,35 +1,33 @@
-# Production-like stack: a single container serves the React app and the API.
-#   docker compose up -d --build
+# PackFlow production stack: one container serves the React app and the API.
+#   docker compose up -d            (in the repo, docker-compose.override.yml adds the build)
 #   http://localhost:10000
-# Data (SQLite) persists in the "packflow-data" volume across restarts/rebuilds.
+#
+# Database: SQLite in the "packflow-data" volume (survives restarts, rebuilds and upgrades).
+# On the FIRST start with an empty volume, ./seed/packflow.db (if present) is restored
+# into the volume, so a deployment bundle arrives with all its data. See docs/DOCKER.md.
+#
+# Settings and secrets (Clerk, SMTP, Slack, e-mail footer...) come from .env.
 name: packflow
 
 services:
   app:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      target: runtime
     image: packflow:latest
     container_name: packflow-app
     restart: unless-stopped
     ports:
       - "${PACKFLOW_PORT:-10000}:10000"
+    env_file:
+      - path: .env
+        required: false
     environment:
+      # Fixed container paths; they win over anything in .env.
       PORT: "10000"
       PACKFLOW_DB_PATH: /app/data/packflow.db
-      PACKFLOW_SEED_REFERENCE_CATALOG: "${PACKFLOW_SEED_REFERENCE_CATALOG:-true}"
-      SLACK_WEBHOOK_URL: "${SLACK_WEBHOOK_URL:-}"
-      SLACK_BOT_TOKEN: "${SLACK_BOT_TOKEN:-}"
-      SLACK_CHANNEL_ID: "${SLACK_CHANNEL_ID:-}"
-      CLERK_PUBLISHABLE_KEY: "${CLERK_PUBLISHABLE_KEY:-}"
-      CLERK_SECRET_KEY: "${CLERK_SECRET_KEY:-}"
-      CLERK_AUTHORIZED_PARTIES: "${CLERK_AUTHORIZED_PARTIES:-}"
-      AUTH_ALLOWED_EMAIL_DOMAINS: "${AUTH_ALLOWED_EMAIL_DOMAINS:-}"
-      AUTH_BOOTSTRAP_ADMINS: "${AUTH_BOOTSTRAP_ADMINS:-}"
-      AUTH_APP_URL: "${AUTH_APP_URL:-}"
+      PACKFLOW_SEED_DB: /app/seed/packflow.db
+      PACKFLOW_SEED_REFERENCE_CATALOG: "${PACKFLOW_SEED_REFERENCE_CATALOG:-false}"
     volumes:
       - packflow-data:/app/data
+      - ./seed:/app/seed:ro
     read_only: true
     tmpfs:
       - /tmp

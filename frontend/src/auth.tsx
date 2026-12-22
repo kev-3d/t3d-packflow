@@ -30,10 +30,17 @@ export function AuthGate({ children }: { children: ReactNode }) {
   useEffect(() => { api.authConfig().then(setConfig).catch(() => setUnreachable(true)) }, [])
 
   if (unreachable) return <Notice title="We could not reach PackFlow" message="Check that the server is available and try again." action={<Button className="button button--accent" onClick={() => window.location.reload()}>Try again</Button>} />
-  if (!config) return <Loading label="Starting PackFlow…" />
+  if (!config) return <Loading label="Starting OptimusPack…" />
   if (!config.configured) return <Notice title="Sign-in is not configured" message="An administrator must set CLERK_PUBLISHABLE_KEY and CLERK_SECRET_KEY on the server." />
   return (
-    <ClerkProvider publishableKey={config.publishable_key} afterSignOutUrl="/">
+    // Always return to PackFlow after signing in, signing up or out, instead of Clerk's
+    // hosted default page (the instance's paths are not set to this app).
+    <ClerkProvider
+      publishableKey={config.publishable_key}
+      signInFallbackRedirectUrl="/"
+      signUpFallbackRedirectUrl="/"
+      afterSignOutUrl="/"
+    >
       <SessionGate>{children}</SessionGate>
     </ClerkProvider>
   )
@@ -62,7 +69,7 @@ function SessionGate({ children }: { children: ReactNode }) {
       })
       .catch((error: unknown) => {
         if (cancelled) return
-        if (error instanceof ApiError && error.status === 403) setProblem({ title: 'No access to PackFlow', message: error.message })
+        if (error instanceof ApiError && error.status === 403) setProblem({ title: 'No access to OptimusPack', message: error.message })
         else setProblem({ title: 'We could not verify your session', message: error instanceof Error ? error.message : 'Try again in a moment.' })
       })
     return () => { cancelled = true }

@@ -47,8 +47,24 @@ export interface UserUpdate {
   is_active?: boolean
 }
 
-export interface OrderSummary {
+/** Packing priority of a purchase order; only admins change it. */
+export type OrderPriority = 'low' | 'medium' | 'high'
+
+/** Priority fields shared by the order list and the order detail. */
+export interface OrderPriorityFields {
+  priority?: OrderPriority
+  /** 'high' when the requested date is close and the order is not High yet; a hint only. */
+  priority_suggestion?: OrderPriority | null
+  priority_set_by?: string
+  priority_set_at?: string | null
+}
+
+export interface OrderSummary extends OrderPriorityFields {
   id: number
+  /** When the order was created (ISO date-time, UTC). */
+  created_at?: string
+  /** Who created it: the signed-in user's name (or email); empty for older or imported orders. */
+  created_by?: string
   order_number: string
   client: string
   vendor: string
@@ -65,6 +81,8 @@ export interface OrderSummary {
   box_count?: number
   average_utilization?: number
   total_weight_kg?: number
+  /** orders.notes: extracted from the PO (invoice number, charges, notes) and edited in the review form. */
+  notes?: string
 }
 
 export interface DashboardData {
@@ -74,6 +92,8 @@ export interface DashboardData {
     boxes: number
     average_utilization: number
     total_weight_kg: number
+    /** High-priority orders not boxed or shipped yet. */
+    high_priority_pending?: number
   }
   orders: OrderSummary[]
   utilization_series: { label: string; value: number }[]
@@ -108,6 +128,27 @@ export interface Placement {
   name: string
   position: [number, number, number]
   dimensions: [number, number, number]
+  /** Present in plans calculated since units can be placed by hand. */
+  weight_kg?: number
+  rotation_allowed?: boolean
+  fragile?: boolean
+}
+
+/** Where the server placed a unit moved to another box. */
+export interface MoveAnswer {
+  box: number
+  box_type_id: number
+  box_code: string
+  box_name: string
+  dimensions_cm: [number, number, number]
+  position: [number, number, number]
+  dimensions: [number, number, number]
+}
+
+/** One carton of a plan laid out by hand: where every unit is, in cm. */
+export interface LayoutBox {
+  box_type_id: number
+  placements: { sku: string; position: [number, number, number]; dimensions: [number, number, number] }[]
 }
 
 export interface PackedBox {
@@ -126,7 +167,13 @@ export interface PackedBox {
   placements: Placement[]
 }
 
-export type PackingObjective = 'fewest_boxes' | 'lowest_dhl_cost' | 'smallest_volume'
+/** One carton of a plan edited by hand. No box type: the smallest box that holds the contents. */
+export interface ManualBoxContents {
+  box_type_id: number | null
+  items: Record<string, number>
+}
+
+export type PackingObjective ='fewest_boxes' | 'lowest_dhl_cost' | 'smallest_volume'
 
 export interface PackingOption {
   objective: PackingObjective
@@ -150,7 +197,20 @@ export interface PackingResult {
   dhl_zone?: number
   dhl_zone_assumed?: boolean
   options?: PackingOption[]
-  settings?: { allowance_cm: number; gap_cm: number; use_capacities: boolean; allow_on_side: boolean; max_parcel_kg: number | null }
+  /** Box type the user forced the plan to; absent when the plan follows a packing goal. */
+  manual_box?: { id: number; code: string; name: string }
+  /** Box types chosen carton by carton (the user changed a box); absent for recommended plans. */
+  box_choice?: {
+    requested: { id: number; code: string; name: string }[]
+    box_types: number[]
+    removed: { position: number; code: string }[]
+    added: { code: string; name: string }[]
+  }
+  /** Contents of every carton edited by hand (product id -> units); absent for recommended plans. */
+  manual_contents?: ManualBoxContents[]
+  /** Units placed by hand; absent for recommended plans. */
+  manual_layout?: LayoutBox[]
+  settings?: { allowance_cm: number; gap_cm: number; use_capacities: boolean; allow_on_side: boolean; max_parcel_kg: number | null; manual_min_support?: number }
   status: string
   box_count: number
   unit_count: number
@@ -180,11 +240,15 @@ export interface PackingPlan {
   average_utilization: number
   total_weight_kg: number
   created_at: string
+  /** When Save & Finish stored this plan; null while the plan is not saved yet. */
+  saved_at?: string | null
   result: PackingResult
 }
 
-export interface OrderDetailData {
+export interface OrderDetailData extends OrderPriorityFields {
   id: number
+  /** True once any plan of this order was saved: the button then reads Save & Update. */
+  was_saved?: boolean
   order_number: string
   client: string
   vendor: string
@@ -217,11 +281,17 @@ export interface AnalysisReport {
   created_at: string
   download_url: string
   slack_notification?: 'sent' | 'skipped' | 'failed'
+  /** new: first save · update: a saved order changed · unchanged: this plan was already saved. */
+  save_kind?: 'new' | 'update' | 'unchanged'
+  /** What changed since the previous save (only for save_kind 'update'). */
+  changes?: string[]
 }
 
 export interface Product {
   id: number
+  sku?: string
   name: string
+  capacity_family?: string
   length_cm: number
   width_cm: number
   height_cm: number
@@ -232,6 +302,13 @@ export interface Product {
   ean?: string
   tsca_name?: string
   tsca_description?: string
+  /** Version stamp of the photo stored in the database; null when the product has none. */
+  image_updated_at?: string | null
+  /** Catalog list prices for reference (null = not set); order lines use the PO price. */
+  price_usd?: number | null
+  price_eur?: number | null
+  reseller_price_usd?: number | null
+  reseller_price_eur?: number | null
 }
 
 export interface BoxType {
@@ -246,7 +323,11 @@ export interface BoxType {
   reference_50ml: number | null
   reference_250ml: number | null
   active: number
+  volumen: number
 }
+
+/** Weight limit shared by every box; null when only each box's own maximum applies. */
+export interface BoxSettings { max_parcel_kg: number | null }
 
 
 export interface Client {
@@ -313,7 +394,7 @@ export type DhlServiceId = 'express_worldwide' | 'premium_1200' | 'premium_0900'
 export type DhlRateSource = 'dhl' | 'manual' | 'saved'
 export type DemandRegion = 'china_hk' | 'asia' | 'oceania' | 'europe' | 'americas' | 'mena' | 'rest_of_world'
 
-export interface DhlDestination { code: string; name: string; zone: number; demand_region?: DemandRegion }
+export interface DhlDestination { code: string; name: string; zone: number; demand_region?: DemandRegion; eu_vat?: boolean }
 export interface DetectedDestination extends DhlDestination { source: string }
 
 export interface DhlFuelWeek { from: string; to: string; pct: number }
@@ -367,7 +448,7 @@ export interface ShippingQuoteResult {
   volumetric_kg: number
   chargeable_kg: number
   tariff_weight_kg: number
-  rates: { fuel_pct: number; fuel_source: DhlRateSource; fuel_note?: string; demand_per_kg: number; demand_source: DhlRateSource; demand_note?: string; gogreen_per_kg: number; vat_pct: number }
+  rates: { fuel_pct: number; fuel_source: DhlRateSource; fuel_note?: string; demand_per_kg: number; demand_source: DhlRateSource; demand_note?: string; gogreen_per_kg: number; vat_pct: number; vat_applies?: boolean }
   lines: { key: string; label: string; amount: number }[]
   subtotal: number
   vat: number
@@ -470,3 +551,72 @@ export interface ShipmentOrderDefaults {
 }
 
 export interface ShipmentFilters { from?: string; to?: string; q?: string; forwarder?: string; destination?: string; pending?: boolean }
+
+export type SlackEvent = 'order_new' | 'order_updated' | 'package_packed' | 'package_picked_up'
+  | 'digest_daily' | 'digest_weekly' | 'digest_monthly'
+
+export type DigestKind = 'daily' | 'weekly' | 'monthly'
+
+/** When the Slack digests go out: hour (0-23) in this IANA time zone. */
+export interface DigestSchedule { timezone: string; hour: number }
+
+export interface DigestPackage {
+  id: number
+  po: string
+  client: string
+  destination: string
+  forwarder: string
+  order_number: string | null
+  pickup_date: string | null
+  pickup_slot: 'morning' | 'afternoon' | null
+  packed_at: string | null
+  picked_up_at: string | null
+  overdue?: boolean
+}
+
+export interface DigestPreview {
+  data: {
+    kind: DigestKind
+    period: { start: string; end: string; label: string }
+    packed: DigestPackage[]
+    picked_up: DigestPackage[]
+    pending: DigestPackage[]
+    overdue: number
+    unscheduled: number
+    to_pack: number
+    previous: { packed: number; picked_up: number } | null
+    average_hours_to_pickup: number | null
+  }
+  message: { text: string }
+}
+
+export interface SlackSettings {
+  /** How the server posts to Slack; null when it is not configured. */
+  mode: 'webhook' | 'bot' | null
+  /** With the bot token: the Incoming Webhook sends a message when the bot cannot. */
+  webhook_backup: boolean
+  /** Slack member IDs @mentioned, and on which events. */
+  mentions: { user_ids: string[]; events: Record<SlackEvent, boolean> }
+  /** Base link used by the "Open in PackFlow" buttons; null when no app URL is set. */
+  app_url: string | null
+  events: Record<SlackEvent, boolean>
+  labels: Record<SlackEvent, string>
+  counts: Partial<Record<SlackOutboxStatus, number>>
+  digests: DigestSchedule
+}
+
+export type SlackOutboxStatus = 'pending' | 'sending' | 'sent' | 'failed'
+
+export interface SlackOutboxEntry {
+  id: number
+  event: SlackEvent | 'test'
+  title: string
+  status: SlackOutboxStatus
+  attempts: number
+  last_error: string | null
+  created_at: string
+  next_attempt_at: string | null
+  sent_at: string | null
+  /** 'bot' (in the order's thread) or 'webhook' (backup, outside the thread). */
+  via: 'bot' | 'webhook' | null
+}

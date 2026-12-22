@@ -45,18 +45,30 @@
   --ck-dur: 180ms;
 }
 
+/* Mobile first: on phones the zones stack and the page scrolls; from 900px the board fills the
+   dynamic viewport under the app bar (--topbar-h, published by Shell.tsx) and each zone scrolls instead.
+   100vh is kept as a fallback before 100dvh for browsers without dynamic viewport units. */
 .ck {
   display: flex;
   flex-direction: column;
   gap: var(--ck-3);
-  padding: var(--ck-4) var(--ck-5);
+  min-height: calc(100vh - var(--topbar-h, 112px));
+  min-height: calc(100dvh - var(--topbar-h, 112px));
+  padding: var(--ck-3);
+  padding-bottom: calc(var(--ck-3) + env(safe-area-inset-bottom));
   background: var(--ck-bg);
   color: var(--ck-text);
   font-size: 14px;
 }
 @media (min-width: 900px) {
-  /* Fill the viewport under the app bar: each zone scrolls, the page does not. */
-  .ck { height: calc(100dvh - var(--ck-top, 76px)); overflow: hidden; }
+  .ck {
+    height: calc(100vh - var(--topbar-h, 64px));
+    height: calc(100dvh - var(--topbar-h, 64px));
+    min-height: 0;
+    padding: var(--ck-4) var(--ck-5);
+    padding-bottom: calc(var(--ck-4) + env(safe-area-inset-bottom));
+    overflow: hidden;
+  }
 }
 
 .ck :focus-visible { outline: 2px solid var(--ck-focus); outline-offset: 2px; }
@@ -66,7 +78,8 @@
 
 /* ---------- header & summary ---------- */
 .ck-header { display: flex; align-items: center; justify-content: space-between; gap: var(--ck-4); flex-wrap: wrap; }
-.ck-header__title h1 { font: 700 22px/1.15 'Plus Jakarta Sans', sans-serif; letter-spacing: -.01em; }
+.ck-header__title h1 { font: 700 20px/1.15 'Plus Jakarta Sans', sans-serif; letter-spacing: -.01em; }
+@media (min-width: 900px) { .ck-header__title h1 { font-size: 22px; } }
 .ck-header__title p { color: var(--ck-text-3); font-size: 13px; margin-top: 2px; }
 .ck-header__side { display: flex; align-items: center; gap: var(--ck-2); flex-wrap: wrap; }
 .ck-updated { color: var(--ck-text-3); }
@@ -89,7 +102,8 @@
 
 /* ---------- filters ---------- */
 .ck-filters { display: flex; align-items: center; gap: var(--ck-2); flex-wrap: wrap; }
-.ck-search { position: relative; display: flex; align-items: center; flex: 0 1 320px; min-width: 220px; }
+.ck-search { position: relative; display: flex; align-items: center; flex: 1 1 100%; min-width: 0; }
+@media (min-width: 561px) { .ck-search { flex: 0 1 320px; min-width: 220px; } }
 .ck-search > svg { position: absolute; left: 12px; color: var(--ck-text-3); pointer-events: none; }
 .ck-search input {
   width: 100%; height: var(--ck-touch); padding: 0 40px 0 36px;
@@ -122,7 +136,8 @@
 .ck-chip[aria-pressed="true"] { background: var(--ck-carrier-soft, var(--ck-bg)); border-color: var(--ck-carrier, var(--ck-text)); color: var(--ck-carrier, var(--ck-text)); }
 .ck-chip[aria-pressed="true"]::after { content: "✓"; font-size: 12px; }
 .ck-chip--urgent[aria-pressed="true"] { background: var(--ck-red-soft); border-color: var(--ck-red); color: var(--ck-red); }
-.ck-results { margin-left: auto !important; color: var(--ck-text-3); font-size: 13px; }
+.ck-results { width: 100%; color: var(--ck-text-3); font-size: 13px; }
+@media (min-width: 900px) { .ck-results { width: auto; margin-left: auto !important; } }
 .ck-results b { color: var(--ck-text); }
 
 .ck-nomatch {
@@ -165,7 +180,9 @@
 .ck-btn--blocked { background: var(--ck-surface-2); border: 1px dashed var(--ck-line-strong); color: var(--ck-text-3); }
 
 /* ---------- zones ---------- */
-.ck-zones { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(400px, 2fr) minmax(0, 3fr); gap: var(--ck-3); }
+.ck-zones { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ck-3); }
+/* Packing has three columns (To pack, Packed, Picked up), so it gets half the width next to the pickup days. */
+@media (min-width: 900px) { .ck-zones { grid-template-columns: minmax(520px, 1fr) minmax(0, 1fr); } }
 .ck-zone {
   min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden;
   background: var(--ck-surface); border: 1px solid var(--ck-line); border-radius: var(--ck-radius-lg);
@@ -176,9 +193,13 @@
 }
 
 /* Kanban */
-.ck-kanban { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; }
+.ck-kanban { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
 .ck-col { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
-.ck-col + .ck-col { border-left: 1px solid var(--ck-line); }
+.ck-col + .ck-col { border-top: 1px solid var(--ck-line); }
+@media (min-width: 561px) {
+  .ck-kanban { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ck-col + .ck-col { border-top: 0; border-left: 1px solid var(--ck-line); }
+}
 .ck-col__head {
   display: flex; align-items: center; justify-content: space-between; gap: var(--ck-2);
   padding: var(--ck-2) var(--ck-3); border-top: 3px solid var(--ck-accent); background: var(--ck-accent-soft);
@@ -186,7 +207,15 @@
 .ck-col__head h3 { font: 700 15px/1.2 'Plus Jakarta Sans', sans-serif; color: var(--ck-accent-text); }
 .ck-col[data-kind="por_empacar"] { --ck-accent: var(--ck-amber); --ck-accent-soft: var(--ck-amber-soft); --ck-accent-text: var(--ck-amber-text); }
 .ck-col[data-kind="empacados"] { --ck-accent: var(--ck-blue); --ck-accent-soft: var(--ck-blue-soft); --ck-accent-text: var(--ck-blue-text); }
+.ck-col[data-kind="retirados"] { --ck-accent: var(--ck-green); --ck-accent-soft: var(--ck-green-soft); --ck-accent-text: var(--ck-green); }
+.ck-col__note { display: block; margin-top: 2px; color: var(--ck-text-3); font: 600 11px/1.2 'Manrope', sans-serif; letter-spacing: 0; }
+/* Picked-up cards are a record: calmer than the active ones. */
+.ck-col[data-kind="retirados"] .ck-card { background: var(--ck-surface-2); }
+.ck-picked { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; color: var(--ck-green); font-size: 12px; font-weight: 700; }
 .ck-col__body, .ck-day__body { flex: 1; min-height: 0; overflow-y: auto; padding: var(--ck-2); overscroll-behavior: contain; transition: background var(--ck-dur); }
+/* While the page scrolls (phones/tablets), each list is capped to the visible viewport so its own scroll stays usable. */
+.ck-col__body, .ck-day__body { max-height: 60vh; max-height: 60dvh; }
+@media (min-width: 900px) { .ck-col__body, .ck-day__body { max-height: none; } }
 .ck-col__body[data-drop-over], .ck-day__body[data-drop-over] { background: var(--ck-blue-soft); box-shadow: inset 0 0 0 2px var(--ck-blue); }
 .ck-col__body:focus-visible, .ck-day__body:focus-visible { outline-offset: -2px; }
 
@@ -202,9 +231,10 @@
 .ck-days { flex: 1; min-height: 0; display: flex; overflow-x: auto; scroll-snap-type: x proximity; overscroll-behavior-x: contain; }
 .ck-days:focus-visible { outline-offset: -2px; }
 .ck-day {
-  flex: 0 0 clamp(250px, 21vw, 310px); min-height: 0; display: flex; flex-direction: column;
+  flex: 0 0 min(86vw, 310px); min-height: 0; display: flex; flex-direction: column;
   border-right: 1px solid var(--ck-line); scroll-snap-align: start;
 }
+@media (min-width: 900px) { .ck-day { flex-basis: clamp(250px, 21vw, 310px); } }
 .ck-day__head { padding: var(--ck-2) var(--ck-3); border-bottom: 1px solid var(--ck-line); background: var(--ck-surface-2); }
 .ck-day__head h3 { display: flex; align-items: center; gap: 6px; font: 700 15px/1.2 'Plus Jakarta Sans', sans-serif; }
 .ck-day__head small { color: var(--ck-text-3); font: 600 12px/1 'Manrope', sans-serif; }
@@ -238,10 +268,37 @@
 .ck-card[draggable="true"]:active { cursor: grabbing; }
 .ck-card[data-urgency="urgent"] { border-color: var(--ck-red-line); background: var(--ck-red-tint); }
 .ck-card[data-urgency="late"] { border-color: var(--ck-red); box-shadow: 0 0 0 1px var(--ck-red), 0 1px 2px #1717170A; background: var(--ck-red-tint); }
-.ck-card__head { display: flex; align-items: center; justify-content: space-between; gap: var(--ck-2); min-width: 0; }
-.ck-card__track { min-width: 0; overflow-wrap: anywhere; font: 800 14px/1.3 ui-monospace, 'SF Mono', Menlo, Consolas, monospace; letter-spacing: -.01em; }
-.ck-card__sub { color: var(--ck-text-2); font-size: 13px; line-height: 1.35; }
-.ck-card__detail { color: var(--ck-text-3); font-size: 12px; line-height: 1.35; }
+/* In narrow columns the carrier badge drops below the client name instead of squeezing it mid-word. */
+.ck-card__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px var(--ck-2); min-width: 0; }
+.ck-card__client { flex: 1 1 110px; min-width: 0; overflow-wrap: break-word; font: 700 14px/1.3 'Plus Jakarta Sans', sans-serif; color: var(--ck-text); }
+.ck-card__po { color: var(--ck-text-2); font-size: 13px; line-height: 1.35; }
+.ck-card__po b { color: var(--ck-text); font: 800 13px/1.35 ui-monospace, 'SF Mono', Menlo, Consolas, monospace; letter-spacing: -.01em; }
+.ck-card__detail { color: var(--ck-text-3); font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; }
+.ck-card { cursor: pointer; }
+.ck-card[data-open] { border-color: var(--ck-line-strong); box-shadow: 0 4px 14px #1717171A; }
+
+/* Expand toggle: a real button for keyboard and screen readers; the card click does the same. */
+.ck-card__toggle {
+  justify-self: start; display: inline-flex; align-items: center; gap: 4px; min-height: 28px; margin: 2px 0 0 -4px; padding: 0 6px;
+  border: 0; border-radius: var(--ck-radius-sm); background: transparent; color: var(--ck-text-2); font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.ck-card__toggle:hover { background: var(--ck-bg); color: var(--ck-text); }
+.ck-card__toggle svg { transition: transform var(--ck-dur); }
+.ck-card[data-open] .ck-card__toggle svg { transform: rotate(180deg); }
+@media (pointer: coarse) { .ck-card__toggle { min-height: var(--ck-touch); } }
+
+/* Order summary inside an open card (same columns as the order page: product, qty, unit weight). */
+.ck-items { margin-top: 6px; border: 1px solid var(--ck-line); border-radius: var(--ck-radius); background: var(--ck-surface); overflow: hidden; cursor: default; animation: ck-card-in var(--ck-dur) ease-out; }
+.ck-items__head { padding: 8px 10px; border-bottom: 1px solid var(--ck-line); }
+.ck-items__head h5 { margin: 0; font: 700 13px/1.3 'Plus Jakarta Sans', sans-serif; color: var(--ck-text); }
+.ck-items__head p { margin: 2px 0 0; color: var(--ck-text-3); font-size: 12px; }
+.ck-items__state { display: flex; align-items: center; gap: 6px; margin: 0; padding: 8px 10px; color: var(--ck-text-3); font-size: 12px; }
+.ck-items__table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.ck-items__table th { padding: 6px 8px; border-bottom: 1px solid var(--ck-line); color: var(--ck-text-2); font: 700 11px/1.2 'Plus Jakarta Sans', sans-serif; letter-spacing: .04em; text-transform: uppercase; text-align: left; white-space: nowrap; }
+.ck-items__table td { padding: 7px 8px; border-bottom: 1px solid var(--ck-line); color: var(--ck-text-2); vertical-align: top; }
+.ck-items__table tr:last-child td { border-bottom: 0; }
+.ck-items__table th:not(:first-child), .ck-items__table td:not(:first-child) { text-align: right; white-space: nowrap; padding-left: 4px; }
+.ck-items__table td:first-child { color: var(--ck-text); overflow-wrap: anywhere; }
 .ck-card__foot { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 .ck-card__foot > .ck-tag { margin-right: auto; }
 .ck-card__foot > .ck-btn, .ck-card__foot > .ck-select { flex: 1 1 150px; }
@@ -271,7 +328,8 @@
 
 /* ---------- undo toast ---------- */
 .ck-toast {
-  position: fixed; left: 50%; bottom: 20px; z-index: 60; transform: translateX(-50%);
+  position: fixed; left: 50%; bottom: calc(16px + env(safe-area-inset-bottom)); z-index: 60; transform: translateX(-50%);
+  width: max-content; max-width: calc(100vw - 24px);
   display: flex; align-items: center; gap: var(--ck-3); padding: 6px 6px 6px var(--ck-4);
   background: var(--ck-text); color: #fff; border-radius: var(--ck-radius); box-shadow: 0 12px 32px #17171733;
   animation: ck-toast-in var(--ck-dur) ease-out;
@@ -289,17 +347,6 @@
   .ck *, .ck { animation: none !important; transition: none !important; }
 }
 
-/* ---------- smaller screens: zones stack, page scrolls ---------- */
-@media (max-width: 899px) {
-  .ck { padding: var(--ck-3); }
-  .ck-zones { grid-template-columns: 1fr; }
-  .ck-col__body, .ck-day__body { max-height: 65vh; }
-  .ck-results { margin-left: 0 !important; width: 100%; }
-}
-@media (max-width: 560px) {
-  .ck-kanban { grid-template-columns: 1fr; }
-  .ck-col + .ck-col { border-left: 0; border-top: 1px solid var(--ck-line); }
-}
 
 /* ---------- Overview card: the board for one day at a time ---------- */
 .ck-ov { display: flex; flex-direction: column; min-height: 0; }
@@ -357,3 +404,76 @@
 .shipments-card { min-height: 0; }
 @media (max-width: 1350px) { .overview-panels > .shipments-card { grid-column: 1 / -1; } }
 @media (max-width: 570px) { .overview-panels > .shipments-card { grid-column: auto; } }
+
+/* ---------- Confirm pickup dialog (rendered in a portal, so it uses the app's variables) ---------- */
+.pickup-form { width: min(640px, 100%); max-height: calc(100dvh - 40px); display: flex; flex-direction: column; }
+.pickup-form > header p { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+.pickup-form__package b { color: var(--text); font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; }
+.pickup-form__body { flex: 1; min-height: 0; overflow-y: auto; display: grid; gap: 14px; padding: 18px 25px; }
+.pickup-form__state { display: flex; align-items: center; gap: 8px; padding: 28px 25px; color: var(--muted); font-size: 13px; }
+.pickup-form__from { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--muted); font-size: 13px; }
+.pickup-form__from b { color: var(--text); }
+.pickup-form__error { margin: 0 25px 12px; }
+.pickup-field { display: flex; flex-direction: column; gap: 6px; }
+.pickup-field > span, .pickup-attachments legend { color: var(--muted); font: 600 12px/1 'Plus Jakarta Sans', sans-serif; letter-spacing: .03em; text-transform: uppercase; }
+.pickup-field input, .pickup-field textarea { min-height: 40px; font-size: 14px; }
+.pickup-field input { height: 40px; }
+.pickup-field textarea { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; resize: vertical; font: inherit; font-size: 14px; }
+.pickup-field small, .pickup-field__hint { display: flex; align-items: center; gap: 5px; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.pickup-field__warn { margin: 0; color: #8A3D04 !important; font-size: 12px; }
+.pickup-preview { border: 1px solid var(--line); border-radius: 8px; background: #FAFAF8; }
+.pickup-preview summary { min-height: 40px; display: flex; align-items: center; padding: 0 12px; cursor: pointer; font-size: 13px; font-weight: 600; }
+.pickup-preview pre { margin: 0; padding: 4px 12px 12px; max-height: 220px; overflow: auto; white-space: pre-wrap; font: 12px/1.55 ui-monospace, 'SF Mono', Menlo, Consolas, monospace; color: var(--text); }
+.pickup-attachments { display: grid; gap: 8px; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.pickup-attachments legend { padding: 0 4px; }
+.pickup-check { display: flex; align-items: center; gap: 8px; min-height: 40px; font-size: 13px; cursor: pointer; }
+.pickup-check input { width: 18px; height: 18px; }
+.pickup-files { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.pickup-files li { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 4px 0 10px; border-radius: 8px; background: #F5F5F3; font-size: 13px; }
+.pickup-files li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pickup-files li small { color: var(--muted); font-size: 12px; }
+.pickup-files .icon-button { width: 36px; height: 36px; }
+.pickup-add-file { justify-self: start; min-height: 40px; }
+.pickup-notice { display: flex; align-items: flex-start; gap: 8px; margin: 0; padding: 10px 12px; border-radius: 8px; font-size: 13px; line-height: 1.5; }
+.pickup-notice > svg { flex-shrink: 0; margin-top: 2px; }
+.pickup-notice--warn { background: #FEF4E4; color: #8A3D04; }
+.pickup-notice--error { background: #FEF2F1; color: #B42318; }
+.pickup-form > footer { flex-wrap: wrap; }
+.pickup-form > footer .button { min-height: 40px; }
+@media (max-width: 570px) { .pickup-form__body { padding: 14px 16px; } .pickup-form > footer .button { flex: 1 1 100%; } }
+.pickup-preview__frame { display: block; width: 100%; height: 460px; border: 0; border-top: 1px solid var(--line); background: #F3F5F7; }
+.pickup-preview__note { padding: 8px 12px 10px; }
+@media (max-width: 570px) { .pickup-preview__frame { height: 380px; } }
+
+/* Card links row: "Show items" + "View plan". */
+.ck-card__links { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
+.ck-card__plan { color: var(--ck-blue-text); }
+.ck-card__plan:hover { color: var(--ck-blue); }
+
+/* ---------- PO packing-plan dialog (portal: uses the app's variables) ---------- */
+.po-plan { width: min(1180px, 100%); max-height: calc(100dvh - 40px); display: flex; flex-direction: column; }
+.po-plan > header h2 { font-size: 24px; line-height: 1.15; }
+.po-plan__meta { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+.po-plan__body { flex: 1; min-height: 0; overflow-y: auto; display: grid; gap: 16px; padding: 18px 25px; background: #FAFAF8; }
+.po-plan__facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.po-plan__facts > div { display: flex; align-items: center; gap: 10px; padding: 12px 14px; background: #fff; border: 1px solid var(--line); border-radius: 14px; }
+.po-plan__facts small { display: block; color: var(--muted); font: 600 11px/1.2 'Plus Jakarta Sans', sans-serif; letter-spacing: .03em; text-transform: uppercase; }
+.po-plan__facts b { display: block; margin-top: 4px; font: 600 16px/1.2 'Plus Jakarta Sans', sans-serif; color: var(--text); }
+.po-plan__icon { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 10px; background: #F5F5F3; color: var(--text); flex-shrink: 0; }
+.po-plan__pct { font: 700 14px/1 'Plus Jakarta Sans', sans-serif; }
+.po-plan__state { display: flex; align-items: center; gap: 8px; margin: 0; padding: 14px 16px; border-radius: 12px; background: #fff; border: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+.po-plan__state--error { background: #FEF2F1; border-color: #F4C6C1; color: #B42318; }
+.po-plan .packing-workbench { margin: 0; }
+.po-plan > footer { flex-wrap: wrap; }
+.po-plan > footer .button { min-height: 40px; }
+@media (max-width: 900px) { .po-plan__facts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 570px) { .po-plan__body { padding: 14px; } .po-plan > header h2 { font-size: 20px; } }
+
+/* Pickup labels now carry a full dd/mm/yyyy date: trim long ones cleanly in narrow cards. */
+.ck-select select { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+
+/* Order priority (orange): kept apart from the red date-based Urgent / Overdue. */
+.ck-card[data-priority="high"] { box-shadow: inset 4px 0 0 #E87722; }
+.ck-tag--high { background: #E87722; color: #ffffff; border: 1px solid #c9631a; }
+.ck-chip--high[aria-pressed="true"] { background: rgba(232,119,34,.12); border-color: #E87722; color: #8a4210; }
+.ck-card__foot > .ck-tag--high:has(+ .ck-tag) { margin-right: 0; }

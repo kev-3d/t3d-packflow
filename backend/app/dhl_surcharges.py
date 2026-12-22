@@ -31,7 +31,7 @@ from typing import Any, Callable
 logger = logging.getLogger(__name__)
 
 SURCHARGES_PATH = Path(__file__).resolve().parent / "dhl_surcharges.json"
-FUEL_PAGE_URL = "https://mydhl.express.dhl/mt/en/ship/surcharges.html"
+FUEL_PAGE_URL = "https://www.dhl.com/mt-en/home/express/products-and-solutions/products-and-services-overview/surcharges/fuel-surcharge.html#fs-step=connectors"
 WEB_FUEL_KEY = "dhl_fuel_web"
 FETCH_TIMEOUT_SECONDS = 10
 # A quote that finds no published week triggers at most one extra fetch per hour.
@@ -53,6 +53,10 @@ MONTHS = {m: i for i, m in enumerate(
      "September", "October", "November", "December"], start=1)}
 _MONTH = "(" + "|".join(MONTHS) + ")"
 FUEL_ROW = re.compile(rf"{_MONTH}\s+(\d{{1,2}})\s*-\s*(?:{_MONTH}\s+)?(\d{{1,2}}),\s*(\d{{4}})\s+(\d+(?:\.\d+)?)%")
+# Layout of www.dhl.com (since late 2026): one table, International then Domestic column, e.g.
+# "21-27 December 2026 41.75% 31.50%" or "30 November-06 December 2026 48.00% 37.50%".
+DAY_FIRST_FUEL_ROW = re.compile(
+    rf"(?<!\d)(\d{{1,2}})\s*(?:{_MONTH}\s*)?[-–]\s*(\d{{1,2}})\s+{_MONTH}\s+(\d{{4}})\s+(\d+(?:\.\d+)?)\s*%")
 LONG_DATE = re.compile(rf"{_MONTH}\s+(\d{{1,2}}),\s*(\d{{4}})")
 NUM = r"(\d+\.\d+)"
 
@@ -127,16 +131,30 @@ def demand_for(code: str, day: date, data: dict[str, Any] | None = None) -> dict
 
 # --- Parsing of the PDFs saved from DHL's website -------------------------------------
 
+def _week(d1: str, m1: str, d2: str, m2: str, year: str, pct: str) -> dict[str, Any]:
+    """One weekly row; the start month defaults to the end month and may fall in the previous year."""
+    end_month = MONTHS[m2 or m1]
+    start_month = MONTHS[m1 or m2]
+    end = date(int(year), end_month, int(d2))
+    start_year = int(year) - 1 if start_month > end_month else int(year)
+    start = date(start_year, start_month, int(d1))
+    return {"from": start.isoformat(), "to": end.isoformat(), "pct": float(pct)}
+
+
 def parse_fuel_text(text: str) -> list[dict[str, Any]]:
-    """Weekly International Time Definite fuel rows (the first table on the page)."""
+    """Weekly International Time Definite fuel rows.
+
+    Two layouts are read: the older one ("November 23-29, 2026  49.25%", International table first,
+    Domestic table after it) and the current www.dhl.com one ("23-29 November 2026 49.25% 39.25%",
+    one table whose first percentage is International)."""
     section = text.split("Domestic Time Definite", 1)[0]
-    weeks = []
-    for m1, d1, m2, d2, year, pct in FUEL_ROW.findall(section):
-        end_month = MONTHS[m2 or m1]
-        end = date(int(year), end_month, int(d2))
-        start_year = int(year) - 1 if MONTHS[m1] > end_month else int(year)
-        start = date(start_year, MONTHS[m1], int(d1))
-        weeks.append({"from": start.isoformat(), "to": end.isoformat(), "pct": float(pct)})
+    weeks = [_week(d1, m1, d2, m2, year, pct) for m1, d1, m2, d2, year, pct in FUEL_ROW.findall(section)]
+    if not weeks:
+        seen: dict[tuple[str, str], dict[str, Any]] = {}
+        for d1, m1, d2, m2, year, pct in DAY_FIRST_FUEL_ROW.findall(text):
+            week = _week(d1, m1, d2, m2, year, pct)
+            seen.setdefault((week["from"], week["to"]), week)  # first table on the page wins
+        weeks = list(seen.values())
     if not weeks:
         raise ValueError("No weekly International fuel surcharge rows found in the fuel PDF.")
     return sorted(weeks, key=lambda w: w["from"])

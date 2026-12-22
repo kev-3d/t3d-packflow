@@ -141,9 +141,12 @@ test('duplicate order numbers map to the order-number field without guessing oth
 })
 
 const {statusLabel, sortOrders, prioritySuggestions} = await loadModule('../src/workflow.ts')
-test('lifecycle copy reflects the actual four backend states', () => {
+test('lifecycle copy reflects the backend states, including the Checklist ones', () => {
   assert.deepEqual(['needs_review','ready','packed','attention'].map(statusLabel), ['Needs review','Validated','Packing ready','Needs attention'])
-  assert.equal(statusLabel('other'), 'Unknown status')
+  assert.deepEqual(['ready_to_pack','boxed','waiting_for_courier','shipped'].map(statusLabel), ['Ready to pack','Packed','Waiting for courier','Shipped'])
+  // An unlisted value is shown readably instead of "Unknown status"; an empty one still says so.
+  assert.equal(statusLabel('other'), 'Other')
+  assert.equal(statusLabel(''), 'Unknown status')
 })
 test('order sorting is numeric for order numbers, handles absent utilization, and preserves input', () => {
   const rows=[{id:1,order_number:'PO-10',client:'Z',order_date:null,average_utilization:null},{id:2,order_number:'PO-2',client:'A',order_date:'2026-11-02',average_utilization:50}]

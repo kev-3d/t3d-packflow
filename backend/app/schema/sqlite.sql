@@ -51,7 +51,14 @@ CREATE TABLE IF NOT EXISTS orders (
     status TEXT NOT NULL DEFAULT 'needs_review',
     confidence REAL NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    -- Who created the order: a snapshot of the signed-in user's name (or email), and the account.
+    created_by TEXT NOT NULL DEFAULT '',
+    created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    -- Packing priority (low / medium / high), set by an admin; who set it and when.
+    priority TEXT NOT NULL DEFAULT 'medium',
+    priority_set_by TEXT NOT NULL DEFAULT '',
+    priority_set_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS order_items (
@@ -92,7 +99,8 @@ CREATE TABLE IF NOT EXISTS analysis_reports (
     plan_id INTEGER UNIQUE REFERENCES packing_plans(id) ON DELETE SET NULL,
     filename TEXT NOT NULL,
     pdf_content BLOB NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    snapshot_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS clients (
@@ -146,6 +154,17 @@ CREATE TABLE IF NOT EXISTS tsca_declarations (
     updated_at TEXT NOT NULL
 );
 
+-- Editable packing list: one draft per order (mirrors schema/postgres/009_packing_lists.sql).
+CREATE TABLE IF NOT EXISTS packing_lists (
+    order_id INTEGER PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE,
+    draft_json TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    finalized_at TEXT,
+    updated_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 -- Application users. Identities live in Clerk; this table only holds who may use the app
 -- and with which role. clerk_user_id is linked on the first sign-in (matched by verified email).
 CREATE TABLE IF NOT EXISTS users (
@@ -190,8 +209,60 @@ CREATE TABLE IF NOT EXISTS shipments (
     pickup_date TEXT,
     pickup_slot TEXT CHECK (pickup_slot IS NULL OR pickup_slot IN ('morning', 'afternoon')),
     picked_up_at TEXT,
+    -- When it was marked packed (mirrors schema/postgres/015_digests.sql).
+    packed_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS shipments_ship_date_idx ON shipments (ship_date);
+
+-- Digests already sent, one per kind and period (mirrors schema/postgres/015_digests.sql).
+CREATE TABLE IF NOT EXISTS digest_runs (
+    kind TEXT NOT NULL CHECK (kind IN ('daily', 'weekly', 'monthly')),
+    period_start TEXT NOT NULL,
+    outbox_status TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (kind, period_start)
+);
 CREATE INDEX IF NOT EXISTS shipments_order_id_idx ON shipments (order_id);
+
+-- Product photo stored in the database (WebP, at most 600 px), shown in the catalog.
+CREATE TABLE IF NOT EXISTS product_images (
+    product_id INTEGER PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+    mime_type TEXT NOT NULL,
+    content BLOB NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- Slack notifications waiting to be sent, sent or failed (mirrors schema/postgres/012_slack_outbox.sql).
+CREATE TABLE IF NOT EXISTS slack_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sending', 'sent', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    next_attempt_at TEXT,
+    sent_at TEXT,
+    order_id INTEGER,
+    thread_role TEXT,
+    root_status TEXT,
+    root_json TEXT,
+    slack_ts TEXT,
+    via TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_slack_outbox_due ON slack_outbox (status, next_attempt_at);
+
+-- One Slack thread per order (mirrors schema/postgres/013_slack_threads.sql).
+CREATE TABLE IF NOT EXISTS slack_threads (
+    order_id INTEGER PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE,
+    channel TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    root_json TEXT NOT NULL,
+    status_title TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);

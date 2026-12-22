@@ -52,7 +52,7 @@ export function WordmarkPagination({ pageIndex, pageCount, onPageChange, label }
           )}
         </PaginationItem>
         <PaginationItem className="wordmark-pagination__static" aria-hidden="true">
-          <span className="wordmark-pagination__letters">PackFl</span>
+          <span className="wordmark-pagination__letters">OptimusP</span>
           <span className="wordmark-pagination__label">&nbsp;</span>
         </PaginationItem>
         {pages.map((page) => {
@@ -66,14 +66,14 @@ export function WordmarkPagination({ pageIndex, pageCount, onPageChange, label }
                 aria-label={active ? `Page ${page + 1}, current page` : `Go to page ${page + 1}`}
                 className={columnLink}
               >
-                <span className={`wordmark-pagination__o ${active ? 'is-current' : ''}`} aria-hidden="true">o</span>
+                <span className={`wordmark-pagination__o ${active ? 'is-current' : ''}`} aria-hidden="true">a</span>
                 <span className={`wordmark-pagination__label ${active ? 'is-current' : ''}`}>{page + 1}</span>
               </PaginationLink>
             </PaginationItem>
           )
         })}
         <PaginationItem className="wordmark-pagination__static" aria-hidden="true">
-          <span className="wordmark-pagination__letters">w</span>
+          <span className="wordmark-pagination__letters">ck</span>
           <span className="wordmark-pagination__label">&nbsp;</span>
         </PaginationItem>
         <PaginationItem className="wordmark-pagination__edge">

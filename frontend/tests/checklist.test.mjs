@@ -161,3 +161,37 @@ test('pickups only on weekdays: weekends are skipped unless a package is already
   const onSaturday = [packageFromApi({ ...row({ status: 'packed' }), pickup_date: '2026-11-28' })]
   assert.deepEqual(days(onSaturday), ['Today', 'Tomorrow', 'Monday', 'Tuesday', 'Wednesday', 'Thursday'])
 })
+
+test('pickup e-mail attachments follow the server limits', () => {
+  const limits = { max_files: 3, max_bytes: 1000, extensions: ['.pdf', '.png'] }
+  assert.equal(model.attachmentProblem([{ name: 'a.PDF', size: 10 }], limits), null)
+  assert.match(model.attachmentProblem([{ name: 'run.exe', size: 10 }], limits), /not allowed/)
+  assert.match(model.attachmentProblem([{ name: 'a.pdf', size: 0 }], limits), /empty/)
+  assert.match(model.attachmentProblem([{ name: 'a.pdf', size: 600 }, { name: 'b.png', size: 600 }], limits), /too large/)
+  // The packing list added by the server counts toward the file limit.
+  assert.match(model.attachmentProblem([{ name: 'a.pdf', size: 1 }, { name: 'b.pdf', size: 1 }, { name: 'c.pdf', size: 1 }], limits, 1), /at most 3/)
+  assert.equal(model.formatBytes(2048), '2 KB')
+  assert.equal(model.formatBytes(3 * 1024 * 1024), '3.0 MB')
+})
+
+test('picked-up packages fill their own column, most recent first', () => {
+  const earlier = new Date(now.getTime() - 26 * 3600 * 1000).toISOString()
+  const packages = [
+    ...fixtures(),
+    packageFromApi(row({ id: 50, carrier: 'TNT', status: 'picked_up', picked_up_at: earlier, po: 'PO-OLD' }, -1)),
+  ]
+  const kanban = selectKanban(packages, EMPTY_FILTERS, today)
+  assert.deepEqual(kanban.retirados.map(p => p.po), ['PO-1', 'PO-OLD'])
+  // They never show in To pack / Packed, and filters apply to them too.
+  assert.ok([...kanban.porEmpacar, ...kanban.empacados].every(p => p.status !== 'retirado'))
+  assert.deepEqual(selectKanban(packages, { ...EMPTY_FILTERS, carriers: ['TNT'] }, today).retirados.map(p => p.po), ['PO-OLD'])
+})
+
+test('pickup time reads relative to today', () => {
+  const at = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 14, 5)
+  assert.match(model.pickedUpLabel(at.toISOString(), today), /^Today, 2:05\sPM$/)
+  const yesterday = new Date(at.getTime() - 24 * 3600 * 1000)
+  assert.match(model.pickedUpLabel(yesterday.toISOString(), today), /^Yesterday, /)
+  assert.equal(model.pickedUpLabel(null, today), 'Picked up')
+})
+

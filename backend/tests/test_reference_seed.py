@@ -13,7 +13,11 @@ class ReferenceSeedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(database, 'DB_PATH', Path(folder)/'demo.db'), patch.dict(os.environ, {'PACKFLOW_SEED_REFERENCE_CATALOG':'true'}):
             database.init_db()
             with database.connect() as db:
-                self.assertEqual(db.execute("SELECT COUNT(*) FROM products WHERE sku LIKE 'PRODUCT-%'").fetchone()[0], 16)
+                # 16 reference products: the 3 on the Magigoo price list now carry their real SKU.
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM products WHERE sku LIKE 'PRODUCT-%'").fetchone()[0], 13)
+                self.assertEqual({row["name"]: row["sku"] for row in db.execute(
+                    "SELECT name, sku FROM products WHERE sku IN ('MKIT2018', 'MGK2025', 'MGR2025')")},
+                    {"ProKit": "MKIT2018", "Glide kit": "MGK2025", "Glide roller": "MGR2025"})
                 self.assertEqual(db.execute("SELECT weight_kg FROM products WHERE name='Drywise dryer'").fetchone()[0], 15)
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM box_types WHERE code NOT LIKE 'BX-%'").fetchone()[0], 13)
             order=create_manual_order(OrderReviewPayload(order_number='PO-REF', client='Test', items=[

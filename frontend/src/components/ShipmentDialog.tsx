@@ -7,6 +7,8 @@ import { DOC_COLUMNS, FORWARDERS, todayIso } from '../shipments'
 import type { DhlDestination, Shipment, ShipmentDocField, ShipmentInput, ShipmentOrderCandidate, ShipmentUpdate } from '../types'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
+import { DateInput } from './ui/date-input'
+import { formatDate } from '../dates'
 
 type DocState = 'todo' | 'done' | 'na'
 const docState = (value: boolean | null): DocState => (value === null ? 'na' : value ? 'done' : 'todo')
@@ -116,12 +118,12 @@ export function ShipmentDialog({ shipment, countries, canDelete, onClose, onCrea
               <span>Order *</span>
               <select value={orderId ?? ''} onChange={event => pickOrder(event.target.value)} disabled={candidates === null}>
                 <option value="">{candidates === null ? 'Loading orders…' : 'Select an order ready to ship'}</option>
-                {candidates?.map(order => <option key={order.id} value={order.id}>{order.order_number} · {order.client}{order.order_date ? ` · ${order.order_date}` : ''}</option>)}
+                {candidates?.map(order => <option key={order.id} value={order.id}>{order.order_number} · {order.client}{order.order_date ? ` · ${formatDate(order.order_date)}` : ''}</option>)}
               </select>
               {loadingOrder && <small><LoaderCircle className="spin" size={12} /> Reading client, PO and destination…</small>}
             </label>
           )}
-          <label><span>Ship date *</span><Input type="date" required value={fields.ship_date} onChange={event => set('ship_date', event.target.value)} /></label>
+          <label><span>Ship date *</span><DateInput required value={fields.ship_date} onChange={value => set('ship_date', value)} /></label>
           <label><span>Client *</span><Input required value={fields.client} onChange={event => set('client', event.target.value)} /></label>
           <label><span>PO / reference</span><Input value={fields.po} placeholder="PO number, Shopify #, event…" onChange={event => set('po', event.target.value)} /></label>
           <label>

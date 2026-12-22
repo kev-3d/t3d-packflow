@@ -1,4 +1,4 @@
-import { CheckCircle2, FilterX, PackageOpen, RefreshCw, Search, Siren, Truck, X } from 'lucide-react'
+import { CheckCircle2, FilterX, PackageOpen, RefreshCw, Search, Siren, Truck, X, Zap } from 'lucide-react'
 import type { RefObject } from 'react'
 import { carrierLabel, type Carrier, type Summary } from '../../checklist/model'
 
@@ -64,6 +64,8 @@ type FiltersProps = {
   onToggleCarrier: (carrier: Carrier) => void
   onlyUrgent: boolean
   onToggleUrgent: () => void
+  onlyHigh: boolean
+  onToggleHigh: () => void
   onClear: () => void
   active: boolean
   visible: number
@@ -71,7 +73,7 @@ type FiltersProps = {
 }
 
 export function Filters(props: FiltersProps) {
-  const { searchRef, query, onQueryChange, availableCarriers, carriers, onToggleCarrier, onlyUrgent, onToggleUrgent, onClear, active, visible, total } = props
+  const { searchRef, query, onQueryChange, availableCarriers, carriers, onToggleCarrier, onlyUrgent, onToggleUrgent, onlyHigh, onToggleHigh, onClear, active, visible, total } = props
   return (
     <div className="ck-filters" role="search" aria-label="Search and filter packages">
       <div className="ck-search">
@@ -104,6 +106,10 @@ export function Filters(props: FiltersProps) {
 
       <button type="button" className="ck-chip ck-chip--urgent" aria-pressed={onlyUrgent} onClick={onToggleUrgent}>
         <Siren aria-hidden="true" size={15} />Urgent / overdue only
+      </button>
+
+      <button type="button" className="ck-chip ck-chip--high" aria-pressed={onlyHigh} onClick={onToggleHigh}>
+        <Zap aria-hidden="true" size={15} />High priority only
       </button>
 
       <button type="button" className="ck-btn ck-btn--ghost" onClick={onClear} disabled={!active}>

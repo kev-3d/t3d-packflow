@@ -2,8 +2,7 @@
 import os
 from pathlib import Path
 
-from fastapi.staticfiles import StaticFiles
-
+from .frontend_files import FrontendFiles
 from .main import app
 
 frontend_dir = Path(os.getenv(
@@ -15,4 +14,5 @@ if not (frontend_dir / "index.html").is_file():
 
 # Keep API routes registered before the root mount. The current UI navigates
 # through React state, so unknown URLs correctly return 404 instead of HTML.
-app.mount("/", StaticFiles(directory=frontend_dir, html=True), name="frontend")
+# FrontendFiles: index.html is revalidated on every load, hashed /assets are cached for a year.
+app.mount("/", FrontendFiles(directory=frontend_dir, html=True), name="frontend")

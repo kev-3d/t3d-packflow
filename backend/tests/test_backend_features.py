@@ -13,8 +13,8 @@ from app import database
 from app.auth import User, current_user
 from app.extraction import extract_email
 from app.main import (
-    EmailOrderPayload, OrderItemPayload, OrderReviewPayload, SuggestedItemPayload,
-    app, add_suggested_item, analyze_order, create_email_order, create_manual_order,
+    EmailOrderPayload, LayoutBoxPayload, LayoutPlacementPayload, ManualBoxPayload, ManualContentsPayload, ManualLayoutPayload, OrderItemPayload, OrderReviewPayload, SuggestedItemPayload,
+    app, add_suggested_item, analyze_order, create_email_order, create_manual_order, set_box_contents, set_box_layout,
     delete_all_orders, delete_box, delete_order, delete_product, download_analysis_report, export_order_pdf, get_order, list_analysis_reports,
     review_order, save_analysis_report,
 )
@@ -252,9 +252,10 @@ class BackendFeatureTests(unittest.TestCase):
         analyze_order(order["id"])
         save_analysis_report(order["id"])
         result = delete_order(order["id"])
-        self.assertEqual(result, {"deleted_order_id": order["id"], "order_number": order["order_number"]})
+        # Save & Finish put the order on the shipment checklist; deleting the order takes it off.
+        self.assertEqual(result, {"deleted_order_id": order["id"], "order_number": order["order_number"], "removed_shipments": 1})
         with database.connect() as db:
-            for table in ["order_items", "packing_plans", "analysis_reports"]:
+            for table in ["order_items", "packing_plans", "analysis_reports", "shipments"]:
                 self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table} WHERE order_id = ?", (order["id"],)).fetchone()[0], 0)
         self.assertEqual(get_order(other["id"])["id"], other["id"])
         with self.assertRaises(HTTPException) as missing:
@@ -309,6 +310,46 @@ class BackendFeatureTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as context:
             download_analysis_report(order["id"] + 1, report["id"])
         self.assertEqual(context.exception.status_code, 404)
+
+    def test_box_contents_edited_by_hand_are_kept_and_invalid_edits_change_nothing(self):
+        order = self.make_order()
+        result = analyze_order(order["id"])
+        box = result["boxes"][0]
+        sku = box["items"][0]["sku"]
+        edited = set_box_contents(order["id"], ManualContentsPayload(boxes=[
+            ManualBoxPayload(box_type_id=box["box_type_id"], items={sku: 1})]))
+        self.assertEqual(edited["manual_contents"], [{"box_type_id": box["box_type_id"], "items": {sku: 1}}])
+        self.assertEqual(edited["suggestions"][0]["title"], "Box contents edited by hand")
+        # Recalculating without a goal keeps the edited boxes (and where their units are).
+        again = analyze_order(order["id"])
+        self.assertEqual([b["items"] for b in again["boxes"]], [b["items"] for b in edited["boxes"]])
+        self.assertEqual(again["manual_layout"], edited["manual_layout"])
+        plan_id = get_order(order["id"])["plan"]["id"]
+        with self.assertRaises(HTTPException) as error:
+            set_box_contents(order["id"], ManualContentsPayload(boxes=[ManualBoxPayload(box_type_id=box["box_type_id"], items={sku: 0})]))
+        self.assertEqual(error.exception.status_code, 422)
+        self.assertIn("not in any box", error.exception.detail)
+        self.assertEqual(get_order(order["id"])["plan"]["id"], plan_id)
+        # A packing goal goes back to the recommended boxes.
+        recommended = analyze_order(order["id"], "fewest_boxes")
+        self.assertNotIn("manual_contents", recommended)
+        self.assertNotIn("manual_layout", recommended)
+
+    def test_units_placed_by_hand_are_kept_and_invalid_layouts_change_nothing(self):
+        order = self.make_order()
+        box = analyze_order(order["id"])["boxes"][0]
+        placed = [LayoutPlacementPayload(sku=p["sku"], position=p["position"], dimensions=p["dimensions"]) for p in box["placements"]]
+        saved = set_box_layout(order["id"], ManualLayoutPayload(boxes=[LayoutBoxPayload(box_type_id=box["box_type_id"], placements=placed)]))
+        self.assertEqual(saved["suggestions"][0]["title"], "Units placed by hand")
+        self.assertEqual(analyze_order(order["id"])["manual_layout"], saved["manual_layout"])
+        plan_id = get_order(order["id"])["plan"]["id"]
+        outside = [placed[0].model_copy(update={"position": (500.0, 0.0, 0.0)})] + placed[1:]
+        with self.assertRaises(HTTPException) as error:
+            set_box_layout(order["id"], ManualLayoutPayload(boxes=[LayoutBoxPayload(box_type_id=box["box_type_id"], placements=outside)]))
+        self.assertEqual(error.exception.status_code, 422)
+        self.assertIn("sticks out of the box", error.exception.detail)
+        self.assertEqual(get_order(order["id"])["plan"]["id"], plan_id)
+        self.assertNotIn("manual_layout", analyze_order(order["id"], "fewest_boxes"))
 
     def test_unpriced_filler_keeps_original_box_and_rejects_excess_atomically(self):
         order = self.make_order()

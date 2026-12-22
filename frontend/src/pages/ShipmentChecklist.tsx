@@ -1,6 +1,6 @@
 import { AlertCircle, LoaderCircle, SearchX } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
-import { api, ApiError, type ChecklistActionInput } from '../api'
+import { api, ApiError, type ChecklistActionInput, type PickupResult } from '../api'
 import { useDebouncedValue, useSlashShortcut, useToday, useViewportOffset } from '../checklist/hooks'
 import {
   checklistReducer, countVisible, hasActiveFilters, longDateLabel, packageFromApi, packageTitle,
@@ -11,6 +11,7 @@ import { ChecklistContext, type ChecklistActions, type ChecklistContextValue } f
 import { DayColumn } from '../components/checklist/DayColumn'
 import { Filters, Header } from '../components/checklist/Header'
 import { KanbanColumn } from '../components/checklist/KanbanColumn'
+import { PickupEmailDialog } from '../components/checklist/PickupEmailDialog'
 import { UndoToast } from '../components/checklist/UndoToast'
 import '../checklist.css'
 
@@ -84,7 +85,8 @@ export function ShipmentChecklist({ notify }: Props) {
   const debouncedQuery = useDebouncedValue(query, 150)
   const [carriers, setCarriers] = useState<Carrier[]>([])
   const [onlyUrgent, setOnlyUrgent] = useState(false)
-  const filters = useMemo<FilterState>(() => ({ query: debouncedQuery, carriers, onlyUrgent }), [debouncedQuery, carriers, onlyUrgent])
+  const [onlyHigh, setOnlyHigh] = useState(false)
+  const filters = useMemo<FilterState>(() => ({ query: debouncedQuery, carriers, onlyUrgent, onlyHigh }), [debouncedQuery, carriers, onlyUrgent, onlyHigh])
 
   // Everything on screen is derived from `packages` — no counter is stored.
   const kanban = useMemo(() => selectKanban(packages, filters, today), [packages, filters, today])
@@ -120,15 +122,31 @@ export function ShipmentChecklist({ notify }: Props) {
     assignPickup: (pkg, date, slot) => {
       send(pkg, { type: 'ASSIGN_PICKUP', id: pkg.id, date, slot }, { action: 'assign_pickup', pickup_date: date, pickup_slot: slotToApi(slot) })
       const label = buildPickupOptions(today).find(option => option.date === date && option.slot === slot)?.label ?? date
-      setAnnouncement(`${packageTitle(pkg)}: retiro asignado para ${label}.`)
+      setAnnouncement(`${packageTitle(pkg)}: pickup set for ${label}.`)
     },
+    // Opens the pickup dialog (record the pickup, optionally e-mail the client).
     confirmPickup: pkg => {
-      if (pkg.status !== 'empacado') return
-      send(pkg, { type: 'CONFIRM_PICKUP', id: pkg.id, at: new Date().toISOString() }, { action: 'pick_up' })
-      setUndo(pkg)
-      setAnnouncement(`${packageTitle(pkg)} picked up. You can undo it for a few seconds.`)
+      if (pkg.status === 'empacado') setPickupFor(pkg)
     },
   }), [send, today])
+
+  const [pickupFor, setPickupFor] = useState<Package | null>(null)
+  const pickedUp = (pkg: Package, result: PickupResult) => {
+    dispatch({ type: 'UPSERT', package: packageFromApi(result.package) })
+    const title = packageTitle(pkg)
+    if (result.email.status === 'sent') {
+      // An e-mail cannot be unsent, so there is no undo for this pickup.
+      setUndo(null)
+      setAnnouncement(`${title} picked up. E-mail sent to ${result.email.recipients.join(', ')}.`)
+      notify(`${title} picked up. E-mail sent to the client.`)
+    } else if (result.email.status === 'failed') {
+      setUndo(null)
+      setAnnouncement(`${title} picked up, but the e-mail was not sent.`)
+    } else {
+      setUndo(pkg)
+      setAnnouncement(`${title} picked up. You can undo it for a few seconds.`)
+    }
+  }
 
   const undoPickup = () => {
     if (!undo) return
@@ -141,6 +159,7 @@ export function ShipmentChecklist({ notify }: Props) {
     setQuery('')
     setCarriers([])
     setOnlyUrgent(false)
+    setOnlyHigh(false)
   }
 
   const context = useMemo<ChecklistContextValue>(
@@ -169,6 +188,8 @@ export function ShipmentChecklist({ notify }: Props) {
           onToggleCarrier={carrier => setCarriers(list => (list.includes(carrier) ? list.filter(c => c !== carrier) : [...list, carrier]))}
           onlyUrgent={onlyUrgent}
           onToggleUrgent={() => setOnlyUrgent(value => !value)}
+          onlyHigh={onlyHigh}
+          onToggleHigh={() => setOnlyHigh(value => !value)}
           onClear={clearFilters}
           active={active}
           visible={counts.visible}
@@ -213,6 +234,13 @@ export function ShipmentChecklist({ notify }: Props) {
                   packages={kanban.empacados}
                   emptyMessage={active ? 'No packed packages match the filters.' : 'No packed packages yet.'}
                 />
+                <KanbanColumn
+                  kind="retirados"
+                  title="Picked up"
+                  note="Last 7 days"
+                  packages={kanban.retirados}
+                  emptyMessage={active ? 'No picked-up packages match the filters.' : 'Packages collected by the carrier in the last 7 days appear here.'}
+                />
               </div>
             </section>
 
@@ -227,6 +255,7 @@ export function ShipmentChecklist({ notify }: Props) {
 
         <p className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</p>
         {undo && <UndoToast tracking={packageTitle(undo)} onUndo={undoPickup} onDismiss={() => setUndo(null)} />}
+        {pickupFor && <PickupEmailDialog pkg={pickupFor} onClose={() => setPickupFor(null)} onPickedUp={result => pickedUp(pickupFor, result)} />}
       </div>
     </ChecklistContext.Provider>
   )

@@ -6,8 +6,10 @@ from pathlib import Path
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
+from app.po_lexicon import lexicon
 from app.extraction import (
     _Cell,
+    _address_only,
     _detect_decimal,
     _restore_wrapped_lines,
     _is_item_start,
@@ -183,7 +185,7 @@ class PurchaseOrderPdfTests(unittest.TestCase):
             ],
         )
         self.assertEqual(result["total_amount"], 0)  # "Total qty 155,00" is a quantity, not money
-        self.assertEqual(result["delivery_address"], "Example Printers Nordic AB\nExamplegatan 1\n211 24 MALMO\nSweden")
+        self.assertEqual(result["delivery_address"], "Examplegatan 1\n211 24 MALMO\nSweden")
         self.assertEqual(result["warnings"], ["This purchase order has no prices; only quantities were read."])
 
     def test_a_total_quantity_that_disagrees_with_the_lines_is_flagged(self):
@@ -278,7 +280,7 @@ class ReferenceDocumentTests(unittest.TestCase):
         ])
         self.assertEqual([i["quantity"] for i in result["items"]], [150, 150, 1000, 50, 50, 25, 250, 10, 5, 250, 10, 5])
         self.assertEqual(result["items"][5]["description"], "Magigoo Pro PP - GF - The 3D printing adhesive")
-        self.assertTrue(result["delivery_address"].startswith("3D Prima / Prima Printer Nordic AB"))
+        self.assertTrue(result["delivery_address"].startswith("Blid\u00f6gatan 27D"))
         self.assertEqual(result["warnings"], ["This purchase order has no prices; only quantities were read."])
 
     def test_sample_order_with_codes_instead_of_line_numbers(self):
@@ -288,6 +290,192 @@ class ReferenceDocumentTests(unittest.TestCase):
         self.assertEqual([(i["sku_raw"], i["description"], i["quantity"], i["amount"]) for i in result["items"]],
                          [("MG-50", "50 ml", 60, 570.0), ("MG-120", "120 ml", 12, 192.0), ("PK-100", "ProKit", 4, 180.0)])
         self.assertEqual(result["subtotal"], 942.0)
+
+    def test_shop_invoice_without_line_dates(self):
+        result = self.read("4712_Shopify2060_INV.pdf")
+        self.assertEqual((result["order_number"], result["client"], result["terms"]),
+                         ("SHOPIFY-2060", "Gabriel Brophy-Maclean", "immediate payment"))
+        self.assertEqual([(i["description"], i["quantity"], i["amount"]) for i in result["items"]], [
+            ("Magigoo Glide Original 250ml", 1, 69.0), ("Magigoo Glide kit - Supergrip", 1, 95.0), ("Magigoo Glide Kit", 1, 91.0)])
+        self.assertEqual((result["subtotal"], result["tax_amount"], result["total_amount"]), (277.5, 0.0, 277.5))
+        self.assertEqual(result["warnings"], [])
+
+    def test_invoices_with_a_shipping_line(self):
+        expected = {
+            "407_AddNorth_INV.pdf": ([("Magigoo Original 50ml", 200, 1600.0)], 1688.0),
+            "4704_HAVA3D_INV.pdf": ([("Magigoo Supergrip 50ml", 50, 450.0), ("Magigoo PRO PC", 25, 250.0), ("Magigoo PRO kit", 10, 340.0)], 1127.0),
+        }
+        for name, (items, subtotal) in expected.items():
+            with self.subTest(name=name):
+                result = self.read(name)
+                self.assertEqual([(i["description"], i["quantity"], i["amount"]) for i in result["items"]], items)
+                self.assertEqual(result["subtotal"], subtotal)
+                self.assertIn("Not packed (charges, not products): Shipping - Magigoo", result["notes"])
+                self.assertEqual(result["warnings"], [])
+
+    def test_quickbooks_invoice_with_activity_and_description_columns(self):
+        result = self.read("4718_IGO3D_INV.pdf")
+        self.assertEqual(result["order_number"], "2026/12098")
+        self.assertEqual(result["notes"], "Invoice 4718")
+        self.assertEqual(result["client"], "IGO3D GmbH")
+        self.assertEqual(result["terms"], "30 days")
+        self.assertEqual([(i["sku_raw"], i["description"], i["quantity"], i["unit_price"], i["amount"]) for i in result["items"]], [
+            ("MF2019", "Magigoo Pro Flex", 25, 10.0, 250.0),
+            ("MO2016", "Magigoo Original 50ml", 50, 8.0, 400.0),
+            ("MPA2019", "Magigoo PRO PA", 30, 10.0, 300.0),
+            ("MPP2018", "Magigoo PRO PP", 25, 10.0, 250.0),
+            ("MGS2025", "Magigoo Glide Supergrip 250ml", 10, 44.0, 440.0),
+            ("MGPP2025", "Magigoo Glide PP 250ml", 10, 54.0, 540.0),
+            ("MGPA2025", "Magigoo Glide PA 250ml", 10, 54.0, 540.0),
+        ])
+        self.assertEqual((result["subtotal"], result["total_amount"]), (2720.0, 2720.0))
+        self.assertEqual(result["warnings"], [])
+
+
+class ShopInvoiceTests(unittest.TestCase):
+    """A QuickBooks invoice for an online-shop order: no date in each line (the tax label's first row and
+    the amount sit above the product row), a negative discount line, a shipping line, a private customer
+    in Alberta ("AB" is not a company) and payment terms written in words."""
+
+    def make(self):
+        lines = [
+            (31, 800, "Thought3D Ltd"),
+            (31, 760, "Tax Invoice"),
+            (477, 740, "4721"), (31, 730, "BILL TO"), (207, 730, "SHIP TO"), (410, 730, "INVOICE NO."),
+            (477, 726, "30/11/2026"), (31, 716, "Gabriel Brophy-Maclean"), (207, 716, "Gabriel Brophy-Maclean"), (445, 716, "DATE"),
+            (477, 712, "30/11/2026"), (31, 702, "146 Clenell Crescent"), (207, 702, "146 Clenell Crescent"), (422, 702, "DUE DATE"),
+            (477, 698, "immediate payment"),
+            (31, 688, "Fort McMurray AB T9K 1L2"), (207, 688, "Fort McMurray AB T9K 1L2"), (437, 688, "TERMS"),
+            (31, 674, "Canada"), (207, 674, "Canada"),
+            (306, 640, "PO"), (31, 630, "SHIP VIA"), (306, 626, "Shopify #2060"), (31, 616, "DHL Express"),
+            (124, 590, "ACTIVITY"), (213, 590, "DESCRIPTION"), (320, 590, "QTY"), (390, 590, "TAX"), (461, 590, "RATE"), (527, 590, "AMOUNT"),
+            (32, 579, "DATE"),
+            (391, 569, "21 - Non"), (527, 569, "69.00"),
+            (124, 559, "Magigoo Glide"), (213, 559, "MGO2025, EAN:"), (365, 559, "1"), (488, 559, "69.00"),
+            (124, 547, "Original 250ml"), (213, 547, "5350583000177,"), (401, 547, "EU Sales"),
+            (391, 527, "21 - Non"), (527, 527, "95.00"),
+            (124, 517, "Magigoo Glide"), (213, 517, "MGK2025 - SG,"), (365, 517, "1"), (488, 517, "95.00"),
+            (124, 505, "kit - Supergrip"), (213, 505, "EAN: 5350583000337,"), (401, 505, "EU Sales"),
+            (365, 485, "1"), (391, 485, "21 - Non"), (527, 485, "-25.50"),
+            (124, 475, "Discount"), (213, 475, "BLACKFRIDAY10"), (488, 475, "-25.50"),
+            (124, 463, "Allowed"), (401, 463, "EU Sales"),
+            (365, 443, "1"), (391, 443, "21 - Non"), (527, 443, "48.00"),
+            (124, 433, "Shipping -"), (213, 433, "Shipping"), (488, 433, "48.00"),
+            (124, 421, "Magigoo"), (401, 421, "EU Sales"),
+            (447, 400, "186.50"), (31, 391, "Payment Advice"), (312, 391, "SUBTOTAL"),
+            (447, 386, "0.00"), (312, 377, "TAX"),
+            (447, 372, "186.50"), (312, 363, "TOTAL"),
+            (447, 358, "EUR 186.50"), (312, 349, "BALANCE DUE"),
+        ]
+        return extract_pdf(make_pdf(lines), "shop-invoice.pdf")
+
+    def test_reads_product_lines_without_a_date_and_leaves_out_charges(self):
+        result = self.make()
+        self.assertEqual([(i["line_number"], i["description"], i["quantity"], i["unit_price"], i["amount"]) for i in result["items"]],
+                         [(1, "Magigoo Glide Original 250ml", 1, 69.0, 69.0), (2, "Magigoo Glide kit - Supergrip", 1, 95.0, 95.0)])
+        self.assertIn("Not packed (charges, not products): Discount Allowed -25.50; Shipping - Magigoo 48.00", result["notes"])
+        self.assertEqual((result["subtotal"], result["tax_amount"], result["total_amount"]), (186.5, 0.0, 186.5))
+        self.assertEqual(result["warnings"], [])  # the charges still count when the lines are checked against the subtotal
+
+    def test_private_customer_shop_order_number_and_terms_in_words(self):
+        result = self.make()
+        self.assertEqual(result["client"], "Gabriel Brophy-Maclean")
+        self.assertEqual(result["order_number"], "SHOPIFY-2060")
+        self.assertTrue(result["notes"].startswith("Invoice 4721"))
+        self.assertEqual(result["terms"], "immediate payment")
+
+
+class AddressOnlyTests(unittest.TestCase):
+    """Ship To / Bill To keep the postal address only: the company and contact names are left out."""
+
+    def test_names_above_the_street_are_left_out(self):
+        self.assertEqual(_address_only("Umicore AG & Co. KG\nFrank Diekmann\nRodenbacher Chaussee 4\n63457 Hanau-Wolfgang\nGermany"),
+                         "Rodenbacher Chaussee 4\n63457 Hanau-Wolfgang\nGermany")
+        self.assertEqual(_address_only("Frank Diekmann\nJohn-F.-Kennedy-Str. 44\n63457 Hanau"), "John-F.-Kennedy-Str. 44\n63457 Hanau")
+
+    def test_street_without_number_and_brands_with_digits(self):
+        self.assertEqual(_address_only("Hava3D\nTREMBLAYE SOLUTION\nRUE HIPPOLYTE FOUCAULT\n72000 LE MANS"), "RUE HIPPOLYTE FOUCAULT\n72000 LE MANS")
+        self.assertEqual(_address_only("Rev1 Tech Warehouse\n2901 Auburn Rd"), "2901 Auburn Rd")
+        self.assertEqual(_address_only("3D Prima\nPrima Printer Nordic AB\nBlid\u00f6gatan 27D\n211 24 MALM\u00d6"), "Blid\u00f6gatan 27D\n211 24 MALM\u00d6")
+
+    def test_care_of_names_and_their_repeats_are_left_out(self):
+        self.assertEqual(_address_only("Pontialis GmbH & Co. KG\nc/o 3Dmensionals\nOttostr. 12\n3Dmensionals\n50859 K\u00f6ln\nGermany"),
+                         "Ottostr. 12\n50859 K\u00f6ln\nGermany")
+
+    def test_a_block_with_only_names_is_empty(self):
+        self.assertEqual(_address_only("Example Labs B.V."), "")
+        self.assertEqual(_address_only(""), "")
+
+
+class LexiconRuleTests(unittest.TestCase):
+    def test_company_suffix_closes_the_name(self):
+        lex = lexicon()
+        self.assertTrue(lex.has_company_suffix("Add North 3D AB"))
+        self.assertTrue(lex.has_company_suffix("3DMENSIONALS - PONTIALIS GmbH & Co. KG"))
+        self.assertFalse(lex.has_company_suffix("Fort McMurray AB T9K 1L2"))
+
+    def test_shipping_and_discount_lines_are_not_products(self):
+        lex = lexicon()
+        self.assertEqual(lex.non_product_kind("Shipping - Magigoo"), "shipping")
+        self.assertEqual(lex.non_product_kind("Discount Allowed"), "discount")
+        self.assertIsNone(lex.non_product_kind("Magigoo Glide Kit"))
+
+
+class TwoBaselineInvoiceTests(unittest.TestCase):
+    """A QuickBooks-style invoice: values half a line above their labels, two address columns and
+    lines that span several visual rows (ACTIVITY | DESCRIPTION | QTY | TAX | RATE | AMOUNT)."""
+
+    def make(self, second_line_amount="540.00"):
+        lines = [
+            (31, 800, "Thought3D Ltd"),
+            (31, 760, "Tax Invoice"),
+            (477, 740, "4718"), (31, 730, "BILL TO"), (207, 730, "SHIP TO"), (410, 730, "INVOICE NO."),
+            (477, 726, "27/11/2026"), (31, 716, "Acme Labs GmbH"), (207, 716, "Acme Labs GmbH"), (445, 716, "DATE"),
+            (477, 712, "27/12/2026"), (31, 702, "Bill Street 1"), (207, 702, "Ship Street 5"), (422, 702, "DUE DATE"),
+            (477, 698, "30 days"), (31, 688, "30179 Hannover"), (207, 688, "30179 Hannover"), (437, 688, "TERMS"),
+            (31, 674, "DE815420809"), (207, 674, "DE815420809"),
+            (31, 660, "Tax Registration No."),
+            (306, 640, "PO"), (31, 630, "SHIP VIA"), (306, 626, "2026/12098"), (31, 616, "DHL"),
+            (122, 590, "ACTIVITY"), (209, 590, "DESCRIPTION"), (328, 590, "QTY"), (396, 590, "TAX"), (465, 590, "RATE"), (529, 590, "AMOUNT"),
+            (32, 579, "DATE"),
+            (122, 569, "Magigoo Pro"), (396, 569, "20 - EU"), (529, 569, "250.00"),
+            (32, 559, "27/11/2026"), (209, 559, "MF2019,"), (366, 559, "25"), (490, 559, "10.00"),
+            (122, 547, "Flex"), (209, 547, "EAN:5350583999983,"), (418, 547, "Sales-"),
+            (209, 535, "HTS:3506.99.0000,"), (409, 535, "Reverse"),
+            (414, 523, "Charge"),
+            (122, 505, "Magigoo Glide"), (396, 505, "20 - EU"), (529, 505, second_line_amount),
+            (32, 495, "27/11/2026"), (209, 495, "MGPP2025, EAN:"), (366, 495, "10"), (490, 495, "54.00"),
+            (122, 483, "PP 250ml"), (209, 483, "5350583000252,"),
+            (447, 450, "790.00"), (31, 441, "Intra-Community Supply"), (312, 441, "SUBTOTAL"),
+            (447, 436, "0.00"), (312, 427, "TAX"),
+            (447, 422, "790.00"), (312, 413, "TOTAL"),
+            (447, 408, "EUR 790.00"), (312, 399, "BALANCE DUE"),
+        ]
+        return extract_pdf(make_pdf(lines), "invoice.pdf")
+
+    def test_reads_lines_spanning_several_rows_by_column(self):
+        result = self.make()
+        self.assertEqual(
+            [(i["sku_raw"], i["ean"], i["description"], i["quantity"], i["unit_price"], i["amount"], i["tax_label"]) for i in result["items"]],
+            [("MF2019", "5350583999983", "Magigoo Pro Flex", 25, 10.0, 250.0, "20 - EU Sales-Reverse Charge"),
+             ("MGPP2025", "5350583000252", "Magigoo Glide PP 250ml", 10, 54.0, 540.0, "20 - EU")])
+        self.assertEqual(result["warnings"], [])
+
+    def test_reads_values_printed_beside_their_labels_and_two_address_columns(self):
+        result = self.make()
+        self.assertEqual(result["order_number"], "2026/12098")  # the customer's PO, not the invoice number
+        self.assertEqual(result["notes"], "Invoice 4718")
+        self.assertEqual(result["order_date"], "2026-11-27")
+        self.assertIsNone(result["requested_date"])  # an invoice's due date is a payment date
+        self.assertEqual(result["terms"], "30 days")
+        self.assertEqual(result["billing_address"], "Bill Street 1\n30179 Hannover")
+        self.assertEqual(result["delivery_address"], "Ship Street 5\n30179 Hannover")
+        self.assertEqual((result["subtotal"], result["tax_amount"], result["total_amount"]), (790.0, 0.0, 790.0))
+
+    def test_a_line_that_does_not_add_up_is_flagged(self):
+        result = self.make(second_line_amount="999.00")
+        self.assertEqual(len(result["items"]), 2)
+        self.assertIn("Line 2: quantity x price does not match the amount. Check quantity and price.", result["warnings"])
 
 
 if __name__ == "__main__":

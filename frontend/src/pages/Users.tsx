@@ -5,8 +5,10 @@ import { useCurrentUser } from '../auth'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import type { AppUser, Role } from '../types'
+import { SlackNotifications } from '../components/SlackNotifications'
+import { formatDateTime } from '../dates'
 
-const dateTime = (value: string | null) => value ? new Date(value).toLocaleString() : 'Never'
+const dateTime = (value: string | null) => value ? formatDateTime(value) : 'Never'
 
 export function Users({ notify }: { notify: (message: string, error?: boolean) => void }) {
   const me = useCurrentUser()
@@ -71,7 +73,7 @@ export function Users({ notify }: { notify: (message: string, error?: boolean) =
   return (
     <div className="page list-page users-page">
       <header className="page-header">
-        <div><span className="eyebrow">ADMINISTRATION / ACCESS</span><h1>Users</h1><p>Who can use PackFlow and with which role. Sign-in and passwords are handled by Clerk.</p></div>
+        <div><span className="eyebrow">ADMINISTRATION / ACCESS</span><h1>Users</h1><p>Who can use OptimusPack and with which role. Sign-in and passwords are handled by Clerk.</p></div>
         <div className="catalog-health"><span>ACTIVE USERS</span><strong>{users.filter((user) => user.is_active).length} of {users.length}</strong></div>
       </header>
       <section className="panel data-panel">
@@ -125,6 +127,7 @@ export function Users({ notify }: { notify: (message: string, error?: boolean) =
           </table>
         </div>
       </section>
+      <SlackNotifications notify={notify} />
     </div>
   )
 }

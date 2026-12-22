@@ -16,10 +16,16 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api } from '../api'
 import { useDialogFocus } from '../hooks/useDialogFocus'
-import { applyCatalogProduct, findCatalogProduct, suggestedDeliveryAddress, type ManualItem } from '../manualOrder'
-import type { Client, OrderDetailData, Product } from '../types'
+import { applyCatalogProduct, displaySku, findCatalogProduct, normalizeName, repriceForCurrency, suggestedDeliveryAddress, type ManualItem } from '../manualOrder'
+import { PAYMENT_TERMS } from '../paymentTerms'
+import type { Client, OrderDetailData, OrderPriority, Product } from '../types'
+import { useCurrentUser } from '../auth'
+import { PrioritySelect } from './Priority'
 import { ClientCombobox } from './ClientCombobox'
+import { LowOrderValueDialog } from './LowOrderValueDialog'
 import { ProductCombobox } from './ProductCombobox'
+import { isBelowMinimumValue, orderTotal } from '../orderValue'
+import { DateInput } from './ui/date-input'
 
 interface UploadModalProps {
   onClose: () => void
@@ -28,9 +34,24 @@ interface UploadModalProps {
   products?: Product[]
 }
 
+/** A new order under the EUR minimum, waiting for the user to continue or abandon it. */
+type LowValueCheck =
+  | { kind: 'manual'; total: number; orderNumber: string }
+  | { kind: 'saved'; total: number; orderNumber: string; order: OrderDetailData }
+
 const emptyItem = (): ManualItem => ({ description: '', quantity: 1, unit_price: 0 })
 
-export function UploadModal({ onClose, onComplete, products = [] }: UploadModalProps) {
+export function UploadModal({ onClose, onComplete: finish, products = [] }: UploadModalProps) {
+  const { is_admin: isAdmin } = useCurrentUser()
+  // Admins can set the priority while creating the order; everyone else gets the default, Medium.
+  const [priority, setPriority] = useState<OrderPriority>('medium')
+  const onComplete = async (created: OrderDetailData) => {
+    if (isAdmin && priority !== 'medium') {
+      try { created = await api.setOrderPriority(created.id, priority) }
+      catch { /* The order exists; its priority can still be set from the order page. */ }
+    }
+    finish(created)
+  }
   const [mode, setMode] = useState<'pdf' | 'manual' | 'email'>('pdf')
   const [email, setEmail] = useState({ text: '', client: '', subject: '' })
   const [file, setFile] = useState<File | null>(null)
@@ -38,7 +59,11 @@ export function UploadModal({ onClose, onComplete, products = [] }: UploadModalP
   const [error, setError] = useState('')
   const errorRef = useRef<HTMLParagraphElement>(null)
   useEffect(() => { if (error) errorRef.current?.focus() }, [error])
-  const dialogRef = useDialogFocus(onClose, busy)
+  const [lowValue, setLowValue] = useState<LowValueCheck | null>(null)
+  const [lowValueBusy, setLowValueBusy] = useState(false)
+  const [lowValueError, setLowValueError] = useState('')
+  // While the low-value warning is open it owns focus and Escape, so this dialog's trap is paused.
+  const dialogRef = useDialogFocus(onClose, busy, !lowValue)
   const [clients, setClients] = useState<Client[]>([])
   const clientsRequested = useRef(false)
   // Saved clients feed the Customer dropdown; loaded once, the first time manual entry is opened. On failure it stays free text.
@@ -65,30 +90,52 @@ export function UploadModal({ onClose, onComplete, products = [] }: UploadModalP
   const submitPdf = async () => {
     if (!file) return
     setBusy(true); setError('')
-    try { onComplete(await api.uploadOrder(file)) }
+    try { completeOrWarn(await api.uploadOrder(file), true) }
     catch (err) { setError(err instanceof Error ? err.message : 'The PDF could not be processed.'); setBusy(false) }
   }
 
   const submitEmail = async () => {
     if (!email.text.trim()) { setError('Paste the email you received.'); return }
     setBusy(true); setError('')
-    try { onComplete(await api.createEmailOrder(email)) }
+    // Emails often come without prices; their total is only checked once some price is known.
+    try { const created = await api.createEmailOrder(email); completeOrWarn(created, orderTotal(created) > 0) }
     catch (err) { setError(err instanceof Error ? err.message : 'The email could not be processed.'); setBusy(false) }
   }
 
-  const submitManual = async () => {
-    const validItems = manual.items.filter((item) => item.description.trim())
-    if (!manual.order_number.trim() || !manual.client.trim() || !validItems.length) {
-      setError('Enter the order number, customer and at least one product.'); return
-    }
-    if (validItems.some(item => !Number.isInteger(item.quantity) || item.quantity < 1 || !Number.isFinite(item.unit_price) || item.unit_price < 0)) { setError('Use whole quantities greater than zero and prices of zero or more.'); return }
+  /** Extracted orders already exist on the server: ask before continuing when they are under the minimum. */
+  const completeOrWarn = (created: OrderDetailData, priced: boolean) => {
+    const total = orderTotal(created)
+    if (!isBelowMinimumValue(created.currency, total, priced)) { onComplete(created); return }
+    setBusy(false); setLowValueError('')
+    setLowValue({ kind: 'saved', total, orderNumber: created.order_number, order: created })
+  }
+  const continueLowValue = () => {
+    if (!lowValue) return
+    const check = lowValue
+    setLowValue(null)
+    if (check.kind === 'saved') onComplete(check.order)
+    else createManual()
+  }
+  const abandonLowValue = async () => {
+    if (!lowValue) return
+    if (lowValue.kind === 'manual') { onClose(); return }
+    setLowValueBusy(true); setLowValueError('')
+    try { await api.deleteOrder(lowValue.order.id); onClose() }
+    catch (err) { setLowValueError(err instanceof Error ? err.message : 'The order could not be discarded.'); setLowValueBusy(false) }
+  }
+  // Escape takes the non-destructive path: back to the form, or keep the extracted order.
+  const dismissLowValue = () => { if (lowValue?.kind === 'saved') continueLowValue(); else setLowValue(null) }
+
+  const manualItems = () => manual.items.filter((item) => item.description.trim())
+  const createManual = async () => {
+    const validItems = manualItems()
     setBusy(true); setError('')
     const subtotal = validItems.reduce((sum, item) => sum + item.quantity * item.unit_price, 0)
     try {
       onComplete(await api.createManualOrder({
         ...manual, requested_date: manual.requested_date || null, billing_address: '',
         subtotal, tax_amount: 0, total_amount: subtotal,
-        items: validItems.map((item, index) => ({
+        items: validItems.map(({ catalog_price: _catalogPrice, ...item }, index) => ({
           ...item, line_number: index + 1, requested_date: manual.requested_date || null,
           tax_label: '', discount_percent: 0, amount: item.quantity * item.unit_price,
         })),
@@ -96,12 +143,24 @@ export function UploadModal({ onClose, onComplete, products = [] }: UploadModalP
     } catch (err) { setError(err instanceof Error ? err.message : 'The order could not be created.'); setBusy(false) }
   }
 
+  const submitManual = async () => {
+    const validItems = manualItems()
+    if (!manual.order_number.trim() || !manual.client.trim() || !validItems.length) {
+      setError('Enter the order number, customer and at least one product.'); return
+    }
+    if (validItems.some(item => !Number.isInteger(item.quantity) || item.quantity < 1 || !Number.isFinite(item.unit_price) || item.unit_price < 0)) { setError('Use whole quantities greater than zero and prices of zero or more.'); return }
+    setError('')
+    const total = validItems.reduce((sum, item) => sum + item.quantity * item.unit_price, 0)
+    if (isBelowMinimumValue(manual.currency, total)) { setLowValueError(''); setLowValue({ kind: 'manual', total, orderNumber: manual.order_number.trim() }); return }
+    createManual()
+  }
+
   const updateItem = (index: number, patch: Partial<ManualItem>) => setManual((current) => ({
     ...current,
     items: current.items.map((item, itemIndex) => itemIndex === index ? { ...item, ...patch } : item),
   }))
   const pickProduct = (index: number, product: Product) => {
-    setManual(current => ({ ...current, items: current.items.map((item, itemIndex) => itemIndex === index ? applyCatalogProduct(item, product) : item) }))
+    setManual(current => ({ ...current, items: current.items.map((item, itemIndex) => itemIndex === index ? applyCatalogProduct(item, product, current.currency) : item) }))
     // Move straight to the quantity (the only field left to type) so the next keystroke lands there.
     const quantity = document.getElementById(`manual-qty-${index}`) as HTMLInputElement | null
     quantity?.select()
@@ -113,9 +172,16 @@ export function UploadModal({ onClose, onComplete, products = [] }: UploadModalP
     supplier?.focus()
   }
   const typeDescription = (index: number, text: string) => {
-    // Typing the exact catalog name also fills the catalog price; any other text is kept as free text.
+    // Typing a catalog name or a full SKU fills the line from the catalog (a SKU becomes the product name);
+    // any other text is kept as free text.
     const product = findCatalogProduct(products, text)
-    setManual(current => ({ ...current, items: current.items.map((item, itemIndex) => itemIndex !== index ? item : product ? { ...applyCatalogProduct(item, product), description: text } : { ...item, description: text }) }))
+    const typedName = product && normalizeName(product.name) === normalizeName(text)
+    setManual(current => ({ ...current, items: current.items.map((item, itemIndex) => {
+      if (itemIndex !== index) return item
+      if (!product) return { ...item, description: text, sku_raw: undefined }
+      const filled = applyCatalogProduct(item, product, current.currency)
+      return typedName ? { ...filled, description: text } : filled
+    }) }))
   }
 
   return createPortal((
@@ -176,20 +242,20 @@ export function UploadModal({ onClose, onComplete, products = [] }: UploadModalP
               <label><span>Order number *</span><Input aria-required="true" aria-invalid={!!error && !manual.order_number.trim() || undefined} aria-describedby={error ? "new-order-error" : undefined} value={manual.order_number} onChange={(event) => setManual({ ...manual, order_number: event.target.value.toUpperCase() })} placeholder="PO-0000" /></label>
               <label className="wide"><span>Customer *</span><ClientCombobox aria-required="true" aria-invalid={!!error && !manual.client.trim() || undefined} aria-describedby={error ? "new-order-error" : undefined} value={manual.client} clients={clients} onChange={text => setManual(current => ({ ...current, client: text }))} onSelect={pickClient} placeholder={clients.length ? 'Search saved clients or type a customer' : 'Customer company'} /></label>
               <label><span>Supplier</span><Input id="manual-supplier" value={manual.vendor} onChange={(event) => setManual({ ...manual, vendor: event.target.value })} /></label>
-              <label><span>Order date</span><Input type="date" value={manual.order_date} onChange={(event) => setManual({ ...manual, order_date: event.target.value })} /></label>
-              <label><span>Requested date</span><Input type="date" value={manual.requested_date} onChange={(event) => setManual({ ...manual, requested_date: event.target.value })} /></label>
-              <label><span>Currency</span><select value={manual.currency} onChange={(event) => setManual({ ...manual, currency: event.target.value })}><option>USD</option><option>EUR</option><option>GBP</option></select></label>
+              <label><span>Order date</span><DateInput value={manual.order_date} onChange={value => setManual(current => ({ ...current, order_date: value }))} /></label>
+              <label><span>Requested date</span><DateInput value={manual.requested_date} onChange={value => setManual(current => ({ ...current, requested_date: value }))} /></label>
+              <label><span>Currency</span><select value={manual.currency} onChange={(event) => { const currency = event.target.value; setManual(current => ({ ...current, currency, items: repriceForCurrency(current.items, products, currency) })) }}><option>USD</option><option>EUR</option><option>GBP</option></select></label>
               <label className="wide"><span>Delivery address</span><textarea value={manual.delivery_address} onChange={(event) => setManual({ ...manual, delivery_address: event.target.value })} placeholder="Name, street, city, country" /></label>
-              <label><span>Terms</span><Input value={manual.terms} onChange={(event) => setManual({ ...manual, terms: event.target.value })} placeholder="Payment, delivery…" /></label>
+              <label><span>Terms</span><select value={manual.terms} onChange={(event) => setManual({ ...manual, terms: event.target.value })}><option value="">Select payment terms</option>{PAYMENT_TERMS.map(term => <option key={term} value={term}>{term}</option>)}</select></label>
             </div>
             <div className="manual-items-title"><div><strong>Requested products</strong><span>We will use the description to match each product to the catalog.</span></div><button onClick={() => setManual({ ...manual, items: [...manual.items, emptyItem()] })}><Plus size={15} /> Add product</button></div>
             <div className="manual-item-list">
-              <div className="manual-item-head"><span>DESCRIPTION *</span><span>QTY.</span><span>PRICE{manual.currency !== 'EUR' && products.length > 0 && <em className="manual-price-note" title="Catalog prices are in EUR">Catalog prices are in EUR</em>}</span><span>AMOUNT</span><span /></div>
+              <div className="manual-item-head"><span>DESCRIPTION *</span><span>QTY.</span><span>PRICE{manual.currency !== 'EUR' && manual.currency !== 'USD' && products.length > 0 && <em className="manual-price-note" title="Catalog prices exist in EUR and USD only">No catalog prices in {manual.currency}</em>}</span><span>AMOUNT</span><span /></div>
               {manual.items.map((item, index) => (
                 <div className="manual-item" key={index}>
-                  <ProductCombobox aria-label={`Product description ${index + 1}`} aria-required={index === 0 || undefined} aria-invalid={!!error && index === 0 && !manual.items.some(line => line.description.trim()) || undefined} aria-describedby={error ? "new-order-error" : undefined} value={item.description} products={products} onChange={text => typeDescription(index, text)} onSelect={product => pickProduct(index, product)} placeholder={products.length ? 'Search the catalog or type a product' : 'Requested product'} />
+                  <ProductCombobox aria-label={`Product description ${index + 1}`} aria-required={index === 0 || undefined} aria-invalid={!!error && index === 0 && !manual.items.some(line => line.description.trim()) || undefined} aria-describedby={error ? "new-order-error" : undefined} value={item.description} products={products} currency={manual.currency} onChange={text => typeDescription(index, text)} onSelect={product => pickProduct(index, product)} placeholder={products.length ? 'Search by name or SKU, or type a product' : 'Requested product'} />
                   <Input id={`manual-qty-${index}`} aria-label={`Product quantity ${index + 1}`} aria-invalid={!!error && (!Number.isInteger(item.quantity) || item.quantity < 1) || undefined} aria-describedby={error ? "new-order-error" : undefined} type="number" min="1" value={item.quantity} onChange={(event) => updateItem(index, { quantity: Number(event.target.value) })} />
-                  <Input aria-label={`Product price ${index + 1}`} aria-invalid={!!error && (!Number.isFinite(item.unit_price) || item.unit_price < 0) || undefined} aria-describedby={error ? "new-order-error" : undefined} type="number" min="0" step="0.01" value={item.unit_price} onChange={(event) => updateItem(index, { unit_price: Number(event.target.value) })} />
+                  <Input aria-label={`Product price ${index + 1}`} aria-invalid={!!error && (!Number.isFinite(item.unit_price) || item.unit_price < 0) || undefined} aria-describedby={error ? "new-order-error" : undefined} type="number" min="0" step="0.01" value={item.unit_price} onChange={(event) => updateItem(index, { unit_price: Number(event.target.value), catalog_price: false })} />
                   <strong>{manual.currency} {(item.quantity * item.unit_price).toFixed(2)}</strong>
                   <button aria-label={`Remove product ${index + 1}`} disabled={manual.items.length === 1} onClick={() => setManual({ ...manual, items: manual.items.filter((_, itemIndex) => itemIndex !== index) })}><Trash2 size={15} /></button>
                 </div>
@@ -201,6 +267,7 @@ export function UploadModal({ onClose, onComplete, products = [] }: UploadModalP
         {busy && <p className="operation-status" role="status">{mode==='pdf'?'Uploading PDF and extracting order details…':mode==='email'?'Extracting products and quantities from your email…':'Saving the order details…'} You will review catalog matches before calculation.</p>}
         {error && <p ref={errorRef} tabIndex={-1} role="alert" id="new-order-error" className="form-error">{error}</p>}
         <footer>
+          {isAdmin && <PrioritySelect value={priority} disabled={busy} label="Priority of the new order" onChange={setPriority} />}
           <Button className="button button--ghost" disabled={busy} onClick={onClose}>Cancel</Button>
           <Button className="button button--accent" disabled={busy || (mode === 'pdf' && !file) || (mode === 'email' && !email.text.trim())} onClick={mode === 'pdf' ? submitPdf : mode === 'email' ? submitEmail : submitManual}>
             {busy ? <LoaderCircle className="spin" size={18} /> : mode === 'pdf' ? <ScanLine size={18} /> : <Check size={18} />}
@@ -208,6 +275,8 @@ export function UploadModal({ onClose, onComplete, products = [] }: UploadModalP
           </Button>
         </footer>
       </section>
+      {lowValue && <LowOrderValueDialog total={lowValue.total} orderNumber={lowValue.orderNumber || undefined} alreadySaved={lowValue.kind === 'saved'}
+        busy={lowValueBusy} error={lowValueError} onContinue={continueLowValue} onDiscard={abandonLowValue} onDismiss={dismissLowValue} />}
     </div>
   ), document.body)
 }

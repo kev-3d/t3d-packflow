@@ -7,6 +7,8 @@ export const KNOWN_CARRIERS = ['DHL', 'DHL insured', 'TNT', 'UPS', 'MP', 'Shiplo
 export type Carrier = string
 export type PackageStatus = 'por_empacar' | 'empacado' | 'retirado'
 export type PickupSlot = 'Morning' | 'Afternoon'
+/** The order's packing priority (set by an admin); manual shipments are medium. */
+export type Priority = 'low' | 'medium' | 'high'
 export const SLOTS: PickupSlot[] = ['Morning', 'Afternoon']
 
 /** One shipment on the board (a finished PO, or a shipment entered on the Export page). */
@@ -29,6 +31,7 @@ export type Package = {
   pickupSlot: PickupSlot | null
   /** ISO timestamp set when the carrier collected it. */
   pickedUpAt: string | null
+  priority: Priority
 }
 
 /* ---------- API mapping (the server speaks English) ---------- */
@@ -50,6 +53,7 @@ export type ApiChecklistPackage = {
   pickup_date: string | null
   pickup_slot: ApiPickupSlot | null
   picked_up_at: string | null
+  priority?: Priority
 }
 
 const STATUS_FROM_API: Record<ApiPackStatus, PackageStatus> = { to_pack: 'por_empacar', packed: 'empacado', picked_up: 'retirado' }
@@ -74,12 +78,14 @@ export function packageFromApi(row: ApiChecklistPackage): Package {
     pickupDate: row.pickup_date,
     pickupSlot: row.pickup_slot ? SLOT_FROM_API[row.pickup_slot] ?? null : null,
     pickedUpAt: row.picked_up_at,
+    priority: row.priority ?? 'medium',
   }
 }
 
 /** The card title: the tracking number, or the PO while the shipment has none. */
 export function packageTitle(pkg: Pick<Package, 'tracking' | 'po' | 'id'>): string {
-  return pkg.tracking || pkg.po || `Shipment ${pkg.id}`
+  // The PO is what the warehouse calls an order by; the tracking number only when there is no PO.
+  return pkg.po || pkg.tracking || `Shipment ${pkg.id}`
 }
 
 export function carrierLabel(carrier: Carrier): string {
@@ -104,9 +110,11 @@ export type Filters = {
   query: string
   carriers: Carrier[]
   onlyUrgent: boolean
+  /** Only High-priority packages. */
+  onlyHigh?: boolean
 }
 
-export const EMPTY_FILTERS: Filters = { query: '', carriers: [], onlyUrgent: false }
+export const EMPTY_FILTERS: Filters = { query: '', carriers: [], onlyUrgent: false, onlyHigh: false }
 
 /* ---------- dates (local calendar days, never UTC) ---------- */
 
@@ -134,8 +142,9 @@ export function daysBetween(fromIso: string, toIso: string): number {
 const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 const weekdayLong = new Intl.DateTimeFormat('en-US', { weekday: 'long' })
 const weekdayShort = new Intl.DateTimeFormat('en-US', { weekday: 'short' })
-const dayMonth = new Intl.DateTimeFormat('en-US', { day: 'numeric', month: 'short' })
-const longDate = new Intl.DateTimeFormat('en-US', { weekday: 'long', day: 'numeric', month: 'long' })
+
+/** "2026-11-24" -> "24/11/2026": dates are shown as dd/mm/yyyy (same rule as src/dates.ts). */
+const formatDate = (iso: string) => { const [y, m, d] = iso.split('-'); return y && m && d ? `${d}/${m}/${y}` : iso }
 
 const stripDot = (text: string) => text.replace(/\./g, '')
 
@@ -148,20 +157,20 @@ export function dayLabel(iso: string, today: string): string {
   return capitalize(weekdayLong.format(parseIsoDate(iso)))
 }
 
-/** "24 nov" */
+/** "24/11/2026" */
 export function shortDate(iso: string): string {
-  return stripDot(dayMonth.format(parseIsoDate(iso)))
+  return formatDate(iso)
 }
 
-/** "Today", or "Wed 25" — compact and unambiguous next to a time slot. */
+/** "Today", or "Wed 25/11/2026" — unambiguous next to a time slot. */
 export function compactDayLabel(iso: string, today: string): string {
   if (iso === today) return 'Today'
-  const date = parseIsoDate(iso)
-  return `${capitalize(stripDot(weekdayShort.format(date)))} ${date.getDate()}`
+  return `${capitalize(stripDot(weekdayShort.format(parseIsoDate(iso))))} ${formatDate(iso)}`
 }
 
+/** "Thursday, 04/12/2026" */
 export function longDateLabel(iso: string): string {
-  return capitalize(longDate.format(parseIsoDate(iso)))
+  return `${capitalize(weekdayLong.format(parseIsoDate(iso)))}, ${formatDate(iso)}`
 }
 
 /* ---------- reducer ---------- */
@@ -223,12 +232,19 @@ export function urgencyOf(pkg: Package, today: string): Urgency {
   return null
 }
 
-const urgencyRank = (u: Urgency) => (u === 'late' ? 0 : u === 'urgent' ? 1 : 2)
+/** A High-priority package still on the board (not picked up yet). */
+export const isHighPriority = (pkg: Package) => pkg.priority === 'high' && pkg.status !== 'retirado'
 
-/** Late first, then urgent, then earliest pickup, unscheduled last. */
+/** Overdue first, then High priority, then urgent, then the rest. */
+const rank = (pkg: Package, today: string) => {
+  const urgency = urgencyOf(pkg, today)
+  return urgency === 'late' ? 0 : isHighPriority(pkg) ? 1 : urgency === 'urgent' ? 2 : 3
+}
+
+/** Overdue first, then High priority, then urgent, then earliest pickup, unscheduled last. */
 export function comparePackages(today: string) {
   return (a: Package, b: Package) =>
-    urgencyRank(urgencyOf(a, today)) - urgencyRank(urgencyOf(b, today)) ||
+    rank(a, today) - rank(b, today) ||
     (a.pickupDate ?? '9999').localeCompare(b.pickupDate ?? '9999') ||
     (a.status === b.status ? 0 : a.status === 'por_empacar' ? -1 : 1) ||
     a.id - b.id
@@ -254,11 +270,12 @@ export function matchesQuery(pkg: Package, query: string): boolean {
 export function matchesFilters(pkg: Package, filters: Filters, today: string): boolean {
   if (filters.carriers.length && !filters.carriers.includes(pkg.carrier)) return false
   if (filters.onlyUrgent && !urgencyOf(pkg, today)) return false
+  if (filters.onlyHigh && !isHighPriority(pkg)) return false
   return matchesQuery(pkg, filters.query)
 }
 
 export function hasActiveFilters(filters: Filters): boolean {
-  return Boolean(filters.query.trim() || filters.carriers.length || filters.onlyUrgent)
+  return Boolean(filters.query.trim() || filters.carriers.length || filters.onlyUrgent || filters.onlyHigh)
 }
 
 export type TextSegment = { text: string; match: boolean }
@@ -284,14 +301,31 @@ export function splitMatches(text: string, query: string): TextSegment[] {
 
 /* ---------- selectors ---------- */
 
-export type KanbanView = { porEmpacar: Package[]; empacados: Package[] }
+export type KanbanView = { porEmpacar: Package[]; empacados: Package[]; retirados: Package[] }
 
 export function selectKanban(packages: Package[], filters: Filters, today: string): KanbanView {
   const visible = packages.filter(pkg => pkg.status !== 'retirado' && matchesFilters(pkg, filters, today)).sort(comparePackages(today))
   return {
     porEmpacar: visible.filter(pkg => pkg.status === 'por_empacar'),
     empacados: visible.filter(pkg => pkg.status === 'empacado'),
+    // Already collected by the carrier (the server keeps the last 7 days), most recent first.
+    retirados: packages
+      .filter(pkg => pkg.status === 'retirado' && matchesFilters(pkg, filters, today))
+      .sort((a, b) => (b.pickedUpAt ?? '').localeCompare(a.pickedUpAt ?? '') || b.id - a.id),
   }
+}
+
+const pickupTime = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' })
+
+/** "Today, 2:05 PM", "Yesterday, 9:10 AM" or "Mon 14, 4:30 PM": when the carrier collected the package. */
+export function pickedUpLabel(pickedUpAt: string | null, today: string): string {
+  if (!pickedUpAt) return 'Picked up'
+  const moment = new Date(pickedUpAt)
+  if (Number.isNaN(moment.getTime())) return 'Picked up'
+  const day = toIsoDate(moment)
+  const diff = daysBetween(day, today)
+  const when = diff === 0 ? 'Today' : diff === 1 ? 'Yesterday' : compactDayLabel(day, today)
+  return `${when}, ${pickupTime.format(moment)}`
 }
 
 export type CarrierGroupView = {
@@ -484,4 +518,28 @@ export function selectDayTabs(packages: Package[], today: string, horizon = 5): 
     })
   }
   return tabs
+}
+
+/* ---------- Pickup e-mail attachments (mirrors the server limits) ---------- */
+
+export type AttachmentLimits = { max_files: number; max_bytes: number; extensions: string[] }
+
+/** Why these files cannot be attached, or null. `extra` counts files added by the server (the packing list). */
+export function attachmentProblem(files: { name: string; size: number }[], limits: AttachmentLimits, extra = 0): string | null {
+  if (files.length + extra > limits.max_files) return `Attach at most ${limits.max_files} files.`
+  for (const file of files) {
+    const extension = file.name.includes('.') ? file.name.slice(file.name.lastIndexOf('.')).toLowerCase() : ''
+    if (!limits.extensions.includes(extension)) return `${file.name}: file type not allowed (PDF, images, Excel, Word, CSV or text).`
+    if (file.size === 0) return `${file.name} is empty.`
+  }
+  if (files.reduce((total, file) => total + file.size, 0) > limits.max_bytes) {
+    return `Attachments are too large: ${Math.round(limits.max_bytes / 1024 / 1024)} MB in total at most.`
+  }
+  return null
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }

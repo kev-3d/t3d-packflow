@@ -1,29 +1,35 @@
-import { Gauge } from '../components/charts/gauge'
 import { Input } from '../components/ui/input'
 import { Button } from '../components/ui/button'
 import { AlertTriangle, ArrowLeft, Box, Check, ChevronDown, Download, FileCheck2, LoaderCircle, Package, Pencil, Plus, Save, Scale, Sparkles, Tag, Trash2, Wallet } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, api } from '../api'
-import { BoxNavigation } from '../components/BoxNavigation'
 import { ClientRequirementsNote } from '../components/ClientRequirementsNote'
 import { boundedBoxIndex } from '../resultPresentation'
 import { SourceDocument } from '../components/SourceDocument'
 import { RecommendationPreview } from '../components/RecommendationPreview'
 import { prioritySuggestions, type RecommendationPreview as Preview } from '../workflow'
-import { BoxVisual } from '../components/BoxVisual'
+import { PackingWorkbench } from '../components/PackingWorkbench'
 import { DHL_PANEL_ID, DhlShippingPanel, type DhlRateStatus } from '../components/DhlShippingPanel'
-import { colorForProduct } from '../components/box3d/sceneBuilder'
 import { ReviewProductsTable } from '../components/ReviewProductsTable'
+import { AutoTextarea } from '../components/AutoTextarea'
 import { PackingObjectives } from '../components/PackingObjectives'
 import { TscaDialog } from '../components/TscaDialog'
+import { PackingListEditor } from '../components/PackingListEditor'
+import { PAYMENT_TERMS, termsOptions } from '../paymentTerms'
 import { fieldId, makeDraft, reviewPayload, serverIssues, validateReview, type DraftItem, type ReviewIssue } from '../review'
-import type { AnalysisReport, OrderDetailData, OrderItem, PackingObjective, PackingResult, Product } from '../types'
+import type { AnalysisReport, BoxType, LayoutBox, ManualBoxContents, OrderDetailData, OrderItem, PackingObjective, PackingResult, Product } from '../types'
+import { DateInput } from '../components/ui/date-input'
+import { useCurrentUser } from '../auth'
+import { PriorityBadge, PrioritySelect } from '../components/Priority'
+import { formatDate } from '../dates'
+import { PACKED_STATUSES } from '../workflow'
+import type { OrderPriority } from '../types'
 
 interface DetailProps {
   order: OrderDetailData
   onBack: () => void
   onRefresh: () => Promise<void>
-  onSaved: (slack?: AnalysisReport['slack_notification']) => Promise<void>
+  onSaved: (report: AnalysisReport) => Promise<void>
   notify: (message: string, error?: boolean) => void
 }
 
@@ -46,6 +52,10 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
   const [dhlRate, setDhlRate] = useState<DhlRateStatus>({ state: 'loading' })
   const [operation, setOperation] = useState('')
   const [pendingObjective, setPendingObjective] = useState<PackingObjective>()
+  const [planTab, setPlanTab] = useState<'packing' | 'shipping' | 'packing-list'>('packing')
+  // The packing list editor stays mounted once opened so unsaved edits survive switching tabs.
+  const [packingListOpened, setPackingListOpened] = useState(false)
+  const [boxTypes, setBoxTypes] = useState<BoxType[]>([])
   const [matchedItems, setMatchedItems] = useState(order.items)
   const [catalog, setCatalog] = useState<Product[]>()
   const [catalogError, setCatalogError] = useState(false)
@@ -53,6 +63,18 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
   const [remoteIssues, setRemoteIssues] = useState<ReviewIssue[]>([])
   const [reviewMessage, setReviewMessage] = useState('')
   const summaryRef = useRef<HTMLDivElement>(null)
+  const { is_admin: isAdmin } = useCurrentUser()
+  const [savingPriority, setSavingPriority] = useState(false)
+  const changePriority = async (priority: OrderPriority) => {
+    setSavingPriority(true)
+    try {
+      await api.setOrderPriority(order.id, priority)
+      await onRefresh()
+      notify(`Order ${order.order_number} set to ${priority} priority.`)
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'The priority could not be changed.', true)
+    } finally { setSavingPriority(false) }
+  }
   useEffect(() => {
     setDraft(makeDraft(order)); setMatchedItems(order.items); setEditing(!order.plan); setBoxIndex(0)
     setAttempted(false); setRemoteIssues([]); setReviewMessage(''); setPreview(null); setUndo(null); setExportOpen(false); setHighlightedProduct('')
@@ -73,6 +95,12 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
       .catch(() => { if (!cancelled) setTscaDestination({ eligible: false }) })
     return () => { cancelled = true }
   }, [order.id, dhlRate.destination])
+  useEffect(() => {
+    let cancelled = false
+    api.boxes().then(boxes => { if (!cancelled) setBoxTypes(boxes) }).catch(() => { /* the box picker stays empty */ })
+    return () => { cancelled = true }
+  }, [])
+  useEffect(() => { setPlanTab('packing') }, [order.id])
   useEffect(() => {
     let cancelled = false
     api.products().then(products => { if (!cancelled) { setCatalog(products); setCatalogError(false) } })
@@ -143,31 +171,90 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
     } finally { setBusy(false); setPendingObjective(undefined); setOperation('') }
   }
 
-  const changeAllowance = async (allowanceCm: number) => {
-    setBusy(true); setOperation('Recalculating the packing plan with the new wall clearance…')
+  const changeBox = async (boxTypeId: number | null) => {
+    setBusy(true); setOperation(boxTypeId === null ? 'Going back to the recommended boxes…' : 'Recalculating the order with the selected box…')
     try {
-      await api.analyzeOrder(order.id, undefined, allowanceCm)
+      // No box: back to the recommended plan of the current goal.
+      if (boxTypeId === null) await api.analyzeOrder(order.id, result?.objective ?? 'fewest_boxes')
+      else await api.analyzeOrder(order.id, undefined, undefined, boxTypeId)
       await onRefresh()
       setBoxIndex(0)
-      notify(`Packing plan recalculated with ${allowanceCm} cm wall clearance.`)
+      const box = boxTypes.find(item => item.id === boxTypeId)
+      notify(box ? `Order recalculated with ${box.name} boxes.` : 'Back to the recommended boxes.')
     } catch (error) {
       notify(error instanceof Error ? error.message : 'The packing plan could not be recalculated.', true)
+    } finally { setBusy(false); setOperation('') }
+  }
+
+  // Change the box type of one carton: the order is repacked in the resulting list of boxes.
+  const changeBoxType = async (sequence: number, boxTypeId: number) => {
+    const boxes = order.plan?.result.boxes ?? []
+    const current = boxes.find(box => box.sequence === sequence)
+    if (!current || current.box_type_id === boxTypeId) return
+    const chosen = boxes.map(box => (box.sequence === sequence ? boxTypeId : box.box_type_id))
+    const type = boxTypes.find(item => item.id === boxTypeId)
+    setBusy(true); setOperation(`Repacking the order with box ${sequence} as ${type?.name ?? 'the chosen box'}…`)
+    try {
+      const repacked = await api.analyzeOrder(order.id, undefined, undefined, undefined, chosen) as PackingResult
+      await onRefresh()
+      // Keep the changed carton selected when it is still in the plan.
+      const index = repacked.boxes?.findIndex(box => box.box_type_id === boxTypeId) ?? -1
+      setBoxIndex(index >= 0 ? index : 0)
+      const choice = repacked.box_choice
+      const changes = [
+        choice?.removed.length ? `${choice.removed.length} box${choice.removed.length > 1 ? 'es' : ''} no longer needed` : '',
+        choice?.added.length ? `${choice.added.length} extra box${choice.added.length > 1 ? 'es' : ''} added` : '',
+      ].filter(Boolean).join(', ')
+      notify(`Box ${sequence} changed to ${type?.name ?? 'the chosen box'}; the order was repacked${changes ? ` (${changes})` : ''}.`)
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'The packing plan could not be recalculated.', true)
+    } finally { setBusy(false); setOperation('') }
+  }
+
+  // Contents of every box edited by hand: the server checks weight, capacity and the 3D fit.
+  const saveBoxContents = async (boxes: ManualBoxContents[]): Promise<string | null> => {
+    setBusy(true); setOperation('Packing the boxes with the edited contents…')
+    try {
+      const saved = await api.setBoxContents(order.id, boxes)
+      await onRefresh()
+      setBoxIndex(index => Math.min(index, Math.max(0, saved.boxes.length - 1)))
+      notify('Box contents saved; every box was checked for weight, capacity and fit.')
+      return null
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The box contents could not be saved.'
+      notify(message, true)
+      return message
+    } finally { setBusy(false); setOperation('') }
+  }
+
+  const saveLayout = async (boxes: LayoutBox[]): Promise<string | null> => {
+    setBusy(true); setOperation('Checking and saving the units placed by hand…')
+    try {
+      const saved = await api.setBoxLayout(order.id, boxes)
+      await onRefresh()
+      setBoxIndex(index => Math.min(index, Math.max(0, saved.boxes.length - 1)))
+      notify('Layout saved; every unit was checked for fit, support, weight and capacity.')
+      return null
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The layout could not be saved.'
+      notify(message, true)
+      return message
     } finally { setBusy(false); setOperation('') }
   }
 
   const saveAndFinish = async () => {
     setBusy(true)
     setSavingPlan(true); setOperation('Saving the packing plan and PDF…')
-    let slack: AnalysisReport['slack_notification']
+    let report: AnalysisReport
     try {
-      slack = (await api.savePackingPlan(order.id)).slack_notification
+      report = await api.savePackingPlan(order.id)
     } catch (error) {
       notify(error instanceof Error ? error.message : 'The packing plan could not be saved.', true)
       setBusy(false); setSavingPlan(false); setOperation('')
       return
     }
     setBusy(false); setSavingPlan(false); setOperation('')
-    await onSaved(slack)
+    await onSaved(report)
   }
 
   const exportExcel = async () => {
@@ -262,7 +349,14 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
       {preview && <RecommendationPreview preview={preview} currency={order.currency} busy={busy} error={previewError} onClose={() => setPreview(null)} onApply={applyPreview} />}
       <header className="detail-header">
         <button className="back-button" onClick={onBack}><ArrowLeft size={18} /> Orders</button>
-        <div className="detail-title"><span className="eyebrow">PACKING PLAN / {order.order_number}</span><h1>{order.client}</h1></div>
+        <div className="detail-title"><span className="eyebrow">PACKING PLAN / {order.order_number}</span><h1>{order.client}</h1>
+          <div className="priority-row">
+            {isAdmin
+              ? <PrioritySelect value={order.priority} disabled={savingPriority} label={`Priority of order ${order.order_number}`} onChange={changePriority} />
+              : <PriorityBadge priority={order.priority} />}
+            {order.priority_set_by && <small>Set by {order.priority_set_by}{order.priority_set_at ? ` · ${formatDate(order.priority_set_at)}` : ''}</small>}
+          </div>
+        </div>
         <div className="detail-actions">
           {order.plan && <Button className="button button--ghost" disabled={busy} onClick={toggleEditing}><Pencil size={16} /> {editing ? 'Cancel editing' : 'Edit details'}</Button>}
           {order.plan && <div className="export-menu" ref={exportMenuRef}>
@@ -275,10 +369,15 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
               <button type="button" role="menuitem" disabled={!tscaDestination.eligible} title={tscaDestination.eligible ? undefined : 'Only for shipments to the United States'} onClick={() => { setExportOpen(false); setTscaOpen(true) }}><span>TSCA certification</span><small>{tscaDestination.eligible ? 'US customs declaration (PDF)' : `Only for US shipments${tscaDestination.name ? ` · this order ships to ${tscaDestination.name}` : ''}`}</small></button>
             </div>}
           </div>}
-          {order.plan && !editing && <Button className="button button--accent" disabled={busy || result?.status !== 'complete'} onClick={saveAndFinish}>{savingPlan ? <LoaderCircle className="spin" size={17} /> : <Save size={17} />}{savingPlan ? 'Saving…' : 'Save & Finish'}</Button>}
+          {order.plan && !editing && <Button className="button button--accent" disabled={busy || result?.status !== 'complete'} onClick={saveAndFinish}>{savingPlan ? <LoaderCircle className="spin" size={17} /> : <Save size={17} />}{savingPlan ? 'Saving…' : order.was_saved ? 'Save & Update' : 'Save & Finish'}</Button>}
         </div>
       </header>
 
+      {order.priority === 'high' && !PACKED_STATUSES.has(order.status) && <p className="priority-banner" role="note"><PriorityBadge priority="high" /> Pack this order first.</p>}
+      {isAdmin && order.priority_suggestion === 'high' && <p className="priority-banner priority-banner--suggestion" role="note">
+        Requested for {formatDate(order.requested_date ?? '')}: this order may need High priority.
+        <Button className="button button--ghost" disabled={savingPriority} onClick={() => changePriority('high')}>Set High</Button>
+      </p>}
       {busy && <p role="status" className="operation-status">{operation || 'Completing your request…'}</p>}
       {order.extraction_warnings?.length ? <div className="form-error" role="alert">{order.extraction_warnings.join(' ')}</div> : null}
       {order.client_requirements && <ClientRequirementsNote note={order.client_requirements} />}
@@ -299,16 +398,16 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
               <label><span>Order number</span><Input {...inputAttributes('order_number')} disabled={busy} value={draft.order_number} onChange={(e) => editDraft({ ...draft, order_number: e.target.value })} /></label>
               <label className="wide"><span>Customer</span><Input {...inputAttributes('client')} disabled={busy} value={draft.client} onChange={(e) => editDraft({ ...draft, client: e.target.value })} /></label>
               <label><span>Supplier</span><Input {...inputAttributes('vendor')} disabled={busy} value={draft.vendor} onChange={(e) => editDraft({ ...draft, vendor: e.target.value })} /></label>
-              <label><span>Order date</span><Input {...inputAttributes('order_date')} disabled={busy} type="date" value={draft.order_date} onChange={(e) => editDraft({ ...draft, order_date: e.target.value })} /></label>
-              <label><span>Requested date</span><Input {...inputAttributes('requested_date')} disabled={busy} type="date" value={draft.requested_date} onChange={(e) => editDraft({ ...draft, requested_date: e.target.value })} /></label>
+              <label><span>Order date</span><DateInput {...inputAttributes('order_date')} disabled={busy} value={draft.order_date} onChange={value => editDraft(current => ({ ...current, order_date: value }))} /></label>
+              <label><span>Requested date</span><DateInput {...inputAttributes('requested_date')} disabled={busy} value={draft.requested_date} onChange={value => editDraft(current => ({ ...current, requested_date: value }))} /></label>
               <label><span>Currency</span><select {...inputAttributes('currency')} disabled={busy} value={draft.currency} onChange={(e) => editDraft({ ...draft, currency: e.target.value })}><option>USD</option><option>EUR</option><option>GBP</option></select></label>
             </div>
             {errors.filter(issue => !issue.field.startsWith('items')).map((issue, index) => <p className="field-error" id={`${fieldId(issue.field)}-error`} key={`${issue.field}-${index}`}>{issue.message}</p>)}
             <div className="commercial-fields">
-              <label><span>Delivery address</span><textarea {...inputAttributes('delivery_address')} disabled={busy} value={draft.delivery_address} onChange={(e) => editDraft({ ...draft, delivery_address: e.target.value })} /></label>
-              <label><span>Billing address</span><textarea {...inputAttributes('billing_address')} disabled={busy} value={draft.billing_address} onChange={(e) => editDraft({ ...draft, billing_address: e.target.value })} /></label>
-              <label><span>Terms</span><textarea {...inputAttributes('terms')} disabled={busy} value={draft.terms} onChange={e => editDraft({ ...draft, terms: e.target.value })} /></label>
-              <label><span>Notes</span><textarea {...inputAttributes('notes')} disabled={busy} value={draft.notes} onChange={e => editDraft({ ...draft, notes: e.target.value })} /></label>
+              <label><span>Delivery address</span><AutoTextarea {...inputAttributes('delivery_address')} disabled={busy} value={draft.delivery_address} onChange={(e) => editDraft({ ...draft, delivery_address: e.target.value })} /></label>
+              <label><span>Billing address</span><AutoTextarea {...inputAttributes('billing_address')} disabled={busy} value={draft.billing_address} onChange={(e) => editDraft({ ...draft, billing_address: e.target.value })} /></label>
+              <label><span>Terms</span><select {...inputAttributes('terms')} disabled={busy} value={draft.terms.trim()} onChange={e => editDraft({ ...draft, terms: e.target.value })}><option value="">Select payment terms</option>{termsOptions(draft.terms).map(term => <option key={term} value={term}>{PAYMENT_TERMS.includes(term as typeof PAYMENT_TERMS[number]) ? term : `${term} (from PO)`}</option>)}</select></label>
+              <label><span>Notes</span><AutoTextarea {...inputAttributes('notes')} disabled={busy} value={draft.notes} onChange={e => editDraft({ ...draft, notes: e.target.value })} /></label>
             </div>
             <div className="order-totals-edit">
               <label><span>SUBTOTAL</span><div><small>{draft.currency}</small><Input {...inputAttributes('subtotal')} disabled={busy} type="number" min="0" step="0.01" value={draft.subtotal} onChange={(e) => editDraft({ ...draft, subtotal: Number(e.target.value) })} /></div></label>
@@ -317,7 +416,7 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
             </div>
             <div className="review-items-head" id={fieldId('items')} tabIndex={-1}><div><h3>Products to pack</h3><p>Check descriptions, quantities and prices before calculating.</p></div><button disabled={busy} onClick={() => editDraft({ ...draft, items: [...draft.items, { description: '', quantity: 1, unit_price: 0, requested_date: '', tax_label: '', discount_percent: 0, amount: 0 }] })}><Plus size={15} /> Add line item</button></div>
             <p className="packing-data-note">Catalog measurements may include provisional values from the reference workbook. Confirm them before using this plan for shipping.</p>
-            <ReviewProductsTable items={draft.items} issues={issues} busy={busy} onChange={updateItem} onRemove={index => editDraft(current => ({ ...current, items: current.items.filter((_, i) => i !== index) }))} />
+            <ReviewProductsTable items={draft.items} products={catalog ?? []} currency={draft.currency} issues={issues} busy={busy} onChange={updateItem} onRemove={index => editDraft(current => ({ ...current, items: current.items.filter((_, i) => i !== index) }))} />
             <footer className="review-footer"><span><AlertTriangle size={17} /> {errors.length ? 'Resolve blocking issues before calculation.' : 'Confirm the catalog measurements and quantities.'}</span><div><Button className="button button--ghost" disabled={busy} onClick={() => saveReview(false)}><Save size={16} /> Save and recheck</Button><Button className="button button--accent" disabled={busy} onClick={() => saveReview(true)}>{busy ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={17} />} Validate and calculate</Button></div></footer>
           </article>
           <aside className="source-card">{order.source_type === 'pdf' ? <SourceDocument key={order.id} orderId={order.id} filename={order.source_filename} /> : <section className="source-document"><h3>{order.source_type === 'email' ? 'Received email' : 'Manual entry'}</h3><p>{order.source_type === 'email' ? 'The original pasted email is kept in Notes.' : 'This order was entered manually.'}</p></section>}</aside>
@@ -331,8 +430,11 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
             <article><span className="kpi-title"><Wallet aria-hidden="true" /> ORDER VALUE</span><strong><small>{order.currency} </small>{totalValue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></article>
             <article className="dhl-rate-card">
               <button type="button" aria-controls={DHL_PANEL_ID} title="Show the DHL shipping details" onClick={() => {
-                const panel = document.getElementById(DHL_PANEL_ID) as HTMLDetailsElement | null
-                if (panel) { panel.open = true; panel.scrollIntoView({ behavior: 'smooth', block: 'start' }) }
+                setPlanTab('shipping')
+                requestAnimationFrame(() => {
+                  const panel = document.getElementById(DHL_PANEL_ID) as HTMLDetailsElement | null
+                  if (panel) { panel.open = true; panel.scrollIntoView({ behavior: 'smooth', block: 'start' }) }
+                })
               }}>
                 <span className="kpi-title">
                   <img src="/dhl-logo.png" alt="" className="kpi-title__logo" />
@@ -347,22 +449,30 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
             </article>
 
           </section>
-          {result.options?.length ? <PackingObjectives options={result.options} zone={result.dhl_zone ?? 1} zoneAssumed={result.dhl_zone_assumed ?? true} busy={busy} pending={pendingObjective} onSelect={changeObjective} allowanceCm={result.settings?.allowance_cm ?? 0.5} onAllowanceChange={changeAllowance} /> : null}
-          <section id="selected-box-details" className="packing-workbench pb-3" aria-labelledby={`select-box-${selectedBox.sequence}`}>
-            <article className="panel box-selector-panel">
-              <div className="box-switcher box-switcher--cards"><BoxNavigation boxes={result.boxes} selectedIndex={selectedIndex} onSelect={index => { setBoxIndex(index); setHighlightedProduct('') }} /></div>
-              <BoxVisual key={`${order.plan?.id}-${selectedBox.sequence}`} box={selectedBox} product={highlightedProduct} onProductChange={setHighlightedProduct} />
-            </article>
-            <aside className="box-inspector">
-              <div className="inspector-head"><span>BOX {String(selectedBox.sequence).padStart(2, '0')}</span><strong>{selectedBox.box_code}</strong><em>{selectedBox.box_name}</em></div>
-              <div className="utilization-readout"><div className="box-gauge" role="img" aria-label={`${selectedBox.utilization}% volume utilization`}><Gauge value={selectedBox.utilization} width={90} height={90} totalNotches={40} spacing={45} activeFill="#389D9B" inactiveFill="#E5E5E3" /><strong>{selectedBox.utilization}%</strong></div><div><b>Volume utilization</b><p>{selectedBox.remaining_volume_l} L available</p></div></div>
-              <div className="inspector-metrics"><span><small>GROSS WEIGHT</small><b>{selectedBox.gross_weight_kg} kg</b></span><span><small>CAPACITY</small><b>{selectedBox.max_weight_kg} kg</b></span><span><small>UNITS</small><b>{selectedBox.placements.length}</b></span><span><small>DIMENSIONS</small><b>{selectedBox.dimensions_cm.join('×')}</b></span></div>
-              <div className="contents-list"><h3 id="box-contents-title">Contents</h3><div className="box-legend box-legend--inspector" role="group" aria-labelledby="box-contents-title">{selectedBox.items.map(item => <button key={item.sku} type="button" aria-pressed={highlightedProduct === item.sku} title="Highlight this product in the 3D view" onClick={() => setHighlightedProduct(current => current === item.sku ? '' : item.sku)}><i style={{ background: colorForProduct(item.sku) }} /><span>{item.name}</span><b>×{item.quantity}</b></button>)}</div></div>
-              {result.status === 'complete' && <Button className="button button--ghost box-label-button" disabled={busy} onClick={() => exportShippingDoc('labels', selectedBox.sequence)}><Tag size={16} /> Print label for box {selectedBox.sequence}</Button>}
-            </aside>
-          </section>
+          <div className="plan-tabs" role="tablist" aria-label="Plan sections">
+            <button type="button" role="tab" id="plan-tab-packing" aria-controls="plan-panel-packing" aria-selected={planTab === 'packing'} tabIndex={planTab === 'packing' ? 0 : -1} className={planTab === 'packing' ? 'active' : ''} onClick={() => setPlanTab('packing')}><Package size={16} aria-hidden="true" /> Packing</button>
+            <button type="button" role="tab" id="plan-tab-shipping" aria-controls="plan-panel-shipping" aria-selected={planTab === 'shipping'} tabIndex={planTab === 'shipping' ? 0 : -1} className={planTab === 'shipping' ? 'active' : ''} onClick={() => setPlanTab('shipping')}><img src="/dhl-logo.png" alt="" className="plan-tabs__logo" /> DHL shipping &amp; order summary</button>
+            <button type="button" role="tab" id="plan-tab-packing-list" aria-controls="plan-panel-packing-list" aria-selected={planTab === 'packing-list'} tabIndex={planTab === 'packing-list' ? 0 : -1} className={planTab === 'packing-list' ? 'active' : ''} onClick={() => { setPlanTab('packing-list'); setPackingListOpened(true) }}><FileCheck2 size={16} aria-hidden="true" /> Packing list</button>
+          </div>
+          {/* Both panels stay mounted: the DHL panel feeds the DHL RATE figure above. */}
+          <div role="tabpanel" id="plan-panel-packing" aria-labelledby="plan-tab-packing" hidden={planTab !== 'packing'}>
+          {result.options?.length ? <PackingObjectives options={result.options} busy={busy} pending={pendingObjective} onSelect={changeObjective} boxTypes={boxTypes} manualBox={result.manual_box ?? null} customBoxes={Boolean(result.box_choice || result.manual_contents || result.manual_layout)} onBoxChange={changeBox} /> : null}
+          <PackingWorkbench
+            result={result}
+            planKey={order.plan?.id ?? 0}
+            selectedIndex={selectedIndex}
+            onSelect={setBoxIndex}
+            highlighted={highlightedProduct}
+            onHighlight={setHighlightedProduct}
+            boxTypes={boxTypes}
+            onBoxTypeChange={changeBoxType}
+            onContentsSave={saveBoxContents}
+            onLayoutSave={saveLayout}
+            onLayoutMove={(boxes, from, index, to) => api.moveLayoutUnit(order.id, boxes, from, index, to)}
+            busy={busy}
+            boxAction={sequence => result.status === 'complete' && <Button className="button button--ghost box-label-button" disabled={busy} onClick={() => exportShippingDoc('labels', sequence)}><Tag size={16} /> Print label for box {sequence}</Button>}
+          />
 
-          <DhlShippingPanel orderId={order.id} planId={order.plan?.id ?? null} orderCurrency={order.currency} onStatus={setDhlRate} />
 
 
           <section className="plan-bottom-grid">
@@ -394,8 +504,17 @@ export function OrderDetail({ order, onBack, onRefresh, onSaved, notify }: Detai
               {!(result.product_recommendations || []).length && <div className="recommendation-empty"><Sparkles size={18} /><span>No additional units of the ordered products fit in the selected boxes.</span></div>}
               <div className="operational-notes">{prioritySuggestions(result.suggestions).map((suggestion, index) => <div className={`recommendation recommendation--${suggestion.type}`} key={`${suggestion.title}-${index}`}><i><Sparkles size={18} /></i><div><strong>{suggestion.type === 'warning' ? 'Warning' : suggestion.type === 'weight' ? 'Weight warning' : suggestion.type === 'space' ? 'Space suggestion' : suggestion.type === 'success' ? 'Success' : 'Information'} · {suggestion.title}</strong><p>{suggestion.detail}</p>{suggestion.type === 'space' && <p>No automatic alternative-layout comparison is available. Review the selected boxes or preview an additional product below.</p>}</div><span>{String(index + 1).padStart(2, '0')}</span></div>)}</div>
             </article>
-            <article className="panel item-summary-panel"><header className="panel-header"><div><span className="panel-index">03</span><div><h2>Order summary</h2><p>{result.unit_count} units across {order.items.length} line items</p></div></div></header><div className="simple-items simple-items--products"><div><span>PRODUCT</span><span>QTY.</span><span>UNIT WEIGHT</span></div>{order.items.map((item) => <div key={item.id}><span>{item.description}</span><span>{item.quantity}</span><span>{item.weight_kg?.toFixed(2) || '—'} kg</span></div>)}</div></article>
+
           </section>
+          </div>
+          <div role="tabpanel" id="plan-panel-shipping" aria-labelledby="plan-tab-shipping" className="plan-shipping-panel" hidden={planTab !== 'shipping'}>
+          <DhlShippingPanel orderId={order.id} planId={order.plan?.id ?? null} orderCurrency={order.currency} onStatus={setDhlRate} />
+  <article className="panel item-summary-panel"><header className="panel-header"><div><span className="panel-index">03</span><div><h2>Order summary</h2><p>{result.unit_count} units across {order.items.length} line items</p></div></div></header><div className="simple-items simple-items--products"><div><span>PRODUCT</span><span>QTY.</span><span>UNIT WEIGHT</span></div>{order.items.map((item) => <div key={item.id}><span>{item.description}</span><span>{item.quantity}</span><span>{item.weight_kg?.toFixed(2) || '—'} kg</span></div>)}</div></article>
+          </div>
+          {/* Mounted on first open (it loads the list and renders a live PDF preview). Keyed by plan so a recalculation reloads it. */}
+          {packingListOpened && <div role="tabpanel" id="plan-panel-packing-list" aria-labelledby="plan-tab-packing-list" hidden={planTab !== 'packing-list'}>
+            <PackingListEditor key={`${order.id}-${order.plan?.id ?? 0}`} orderId={order.id} orderNumber={order.order_number} boxTypes={boxTypes} notify={notify} />
+          </div>}
         </>
       ) : <div className="empty-state"><Package size={42} /><h2>This order does not have a packing plan yet.</h2><p>Review its line items to calculate a plan.</p><Button className="button button--accent" onClick={() => setEditing(true)}>Review order</Button></div>}
     </div>

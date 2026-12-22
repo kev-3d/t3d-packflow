@@ -11,3 +11,6 @@ frontend/.vite/
 node_modules
 ./node_modules
 .env
+# Docker deployment: real data and bundles must never be committed
+seed/
+dist/

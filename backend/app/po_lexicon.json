@@ -13,6 +13,7 @@
   },
 
   "labels": {
+    "invoice_number": ["Invoice No", "Invoice No.", "Invoice Number", "Invoice Nr", "Invoice #", "Inv No", "Invoice ID"],
     "order_number": [
       "Order No", "Order No.", "Order Number", "Order Nr", "Order #", "Order ID", "Order Ref", "Order Reference",
       "Our order ID", "Our order no", "Our ref", "Our reference",
@@ -86,6 +87,7 @@
       "Manufacturer No", "Mfr Part", "Artikelnummer", "Art Nr", "Código", "Referencia"
     ],
     "ean": ["EAN", "UPC", "GTIN", "Barcode"],
+    "product": ["Activity", "Product/Service", "Product / Service", "Item Name", "Product Name/Service"],
     "description": [
       "Description", "Item & Description", "Item Description", "Product", "Product Name", "Product Description",
       "Désignation", "Descripción", "Producto", "Artículo", "Bezeichnung", "Beschreibung", "Article", "Descrizione"
@@ -107,6 +109,12 @@
     "date": [
       "Date de la demande", "Delivery Date", "Due Date", "Required Date", "Ship Date", "Fecha de entrega", "Liefertermin"
     ]
+  },
+
+  "_non_product_lines_readme": "Invoice lines that are charges or discounts, not goods to pack: a line whose description starts with one of these words is left out of the products and noted.",
+  "non_product_lines": {
+    "shipping": ["shipping", "freight", "postage", "carriage", "delivery charge", "delivery fee", "frais de port", "versandkosten"],
+    "discount": ["discount", "rebate", "coupon", "remise", "rabatt"]
   },
 
   "company_suffixes": [

@@ -28,7 +28,7 @@
         "backend"
       ],
       "env": {
-        "CLERK_AUTHORIZED_PARTIES": "http://localhost:5175"
+        "CLERK_AUTHORIZED_PARTIES": "http://localhost:5175,http://localhost:5176,http://localhost:5177,http://localhost:5178"
       },
       "port": 8003
     },
@@ -113,6 +113,43 @@
         "PACKFLOW_API_PROXY": "http://127.0.0.1:8005"
       },
       "port": 5176,
+      "autoPort": false
+    },
+    {
+      "name": "api-verify",
+      "runtimeExecutable": "backend/venv/Scripts/python.exe",
+      "runtimeArgs": [
+        "-m",
+        "uvicorn",
+        "app.main:app",
+        "--port",
+        "8009",
+        "--app-dir",
+        "backend"
+      ],
+      "env": {
+        "CLERK_AUTHORIZED_PARTIES": "http://localhost:5179"
+      },
+      "port": 8009,
+      "autoPort": false
+    },
+    {
+      "name": "web-verify",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        "frontend",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5179",
+        "--strictPort"
+      ],
+      "env": {
+        "PACKFLOW_API_PROXY": "http://127.0.0.1:8009"
+      },
+      "port": 5179,
       "autoPort": false
     }
   ]
